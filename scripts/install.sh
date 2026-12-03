@@ -13,8 +13,8 @@
 #   KEYSTONE_VISION_PROVIDER  ollama | openai-compatible | openai | anthropic | disabled
 #   KEYSTONE_VISION_BASE_URL  Vision server URL (empty disables event descriptions for local providers)
 #   KEYSTONE_VISION_MODEL     Vision model name (default: qwen3.5:9b / gpt-4o-mini / claude-haiku-4-5)
-#   KEYSTONE_VISION_API_KEY   API key for cloud or authenticated vision endpoints
-#   KEYSTONE_OLLAMA_URL       Legacy fallback for KEYSTONE_VISION_BASE_URL when unset
+#   KEYSTONE_VISION_API_KEY   API key (required for openai/anthropic; optional for openai-compatible)
+#   KEYSTONE_OLLAMA_URL       Legacy fallback for KEYSTONE_VISION_BASE_URL when using Ollama
 #   KEYSTONE_STT_ENABLED      true/false — Speech-to-Text event transcripts (interactive default: Y)
 #   KEYSTONE_LPR_ENABLED      true/false — License plate recognition (interactive default: Y)
 #   KEYSTONE_ENHANCE_ENABLED  true/false — Enhance Face with GFPGAN (interactive default: Y)
@@ -23,25 +23,6 @@
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
 set -euo pipefail
-
-if [ -n "${KEYSTONE_SETUP_ENV:-}" ] && [ -f "$KEYSTONE_SETUP_ENV" ]; then
-  # shellcheck source=/dev/null
-  . "$KEYSTONE_SETUP_ENV"
-  rm -f "$KEYSTONE_SETUP_ENV"
-fi
-
-REPO_URL=https://github.com/seeARMS/keystone.git
-APP_DIR=/opt/keystone
-SRC_DIR=$APP_DIR/src
-VENV=$APP_DIR/venv
-CONFIG=/etc/keystone/config.yaml
-UNIT=/etc/systemd/system/keystone.service
-# Keystone runs as the `keystone` user and connects over the local socket as the
-# `keystone` role to set the password Protect rotates for its search database
-# (device.sync_postgres_password). PostgreSQL only lets a role with CREATEROLE and
-# ADMIN on `unifi-protect` do that, so the role is not a superuser but can take over
-# `unifi-protect`.
-ADMIN_URL="postgresql:///postgres?host=/var/run/postgresql"
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\nError: %s\n' "$*" >&2; exit 1; }
@@ -74,13 +55,23 @@ write_if_changed() {
   rm -f "$tmp"
 }
 
-write_config() {
-  local controller env_controller=0 env_vision=0 interactive=1
-  local vision_provider="" vision_url="" vision_model="" vision_api_key=""
-  local stt_enabled="" lpr_enabled="" enhance_enabled="" faces_enabled="" aiport_enabled=""
-  local choice contents
+# Shared by install.sh and proxmox-lxc.sh (sourced with KEYSTONE_INSTALL_LIB_ONLY=1).
+# Populates controller, vision_provider, vision_url, vision_model, vision_api_key,
+# stt_enabled, lpr_enabled, enhance_enabled, faces_enabled, and aiport_enabled.
+keystone_collect_setup() {
+  local py=${1:-python3}
+  local env_controller=0 env_vision=0 interactive=1 choice
 
-  declare -F ask_secret >/dev/null || ask_secret() { ask "$1"; }
+  controller=""
+  vision_provider=""
+  vision_url=""
+  vision_model=""
+  vision_api_key=""
+  stt_enabled=""
+  lpr_enabled=""
+  enhance_enabled=""
+  faces_enabled=""
+  aiport_enabled=""
 
   _parse_bool() {
     case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
@@ -110,24 +101,32 @@ write_config() {
   else
     controller=$(ask "UniFi Protect controller IPv4 address: ")
   fi
-  "$VENV/bin/python" -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
+  "$py" -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
     die "Enter a single IPv4 address for the Protect controller (got '$controller')."
 
   if [ "${KEYSTONE_VISION_PROVIDER+x}" = x ] || [ "${KEYSTONE_VISION_BASE_URL+x}" = x ] || [ "${KEYSTONE_OLLAMA_URL+x}" = x ]; then
     env_vision=1
     vision_provider=$(printf '%s' "${KEYSTONE_VISION_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')
-    vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-}}
     vision_model=${KEYSTONE_VISION_MODEL:-}
     vision_api_key=${KEYSTONE_VISION_API_KEY:-}
     case "$vision_provider" in
       "" | ollama | openai-compatible | openai | anthropic | disabled) ;;
       *) die "Invalid KEYSTONE_VISION_PROVIDER: '$vision_provider'." ;;
     esac
+    # Only fall back to legacy KEYSTONE_OLLAMA_URL when using Ollama (or default provider),
+    # never for cloud or OpenAI-compatible providers.
+    if [ -z "$vision_provider" ] || [ "$vision_provider" = ollama ]; then
+      vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-}}
+    else
+      vision_url=${KEYSTONE_VISION_BASE_URL-}
+    fi
     if [ "$vision_provider" = disabled ]; then
       vision_url=""
       vision_model=""
       vision_api_key=""
     elif [ "$vision_provider" = openai ] || [ "$vision_provider" = anthropic ]; then
+      [ -n "$vision_api_key" ] ||
+        die "KEYSTONE_VISION_API_KEY is required when KEYSTONE_VISION_PROVIDER is '$vision_provider'."
       if [ -z "$vision_url" ]; then
         if [ "$vision_provider" = openai ]; then
           vision_url="https://api.openai.com/v1"
@@ -245,6 +244,13 @@ write_config() {
   enhance_enabled=$(_resolve_feature KEYSTONE_ENHANCE_ENABLED true "Enhance Face (GFPGAN; loads only when you click Enhance in Protect)")
   faces_enabled=$(_resolve_feature KEYSTONE_FACES_ENABLED false "Face recognition (InsightFace weights — non-commercial research license; ~0.4 GB RAM; check local biometric laws)")
   aiport_enabled=$(_resolve_feature KEYSTONE_AIPORT_ENABLED false "Virtual AI Port for third-party ONVIF / Scrypted / legacy UniFi cameras (binds port 443)")
+}
+
+write_config() {
+  local controller vision_provider vision_url vision_model vision_api_key
+  local stt_enabled lpr_enabled enhance_enabled faces_enabled aiport_enabled contents
+
+  keystone_collect_setup "$VENV/bin/python"
 
   # Pass values via environment rather than argv so API keys stay out of process listings.
   contents=$(
@@ -269,7 +275,9 @@ import yaml
 template = sys.argv[1]
 contents = Path(template).read_text(encoding="utf-8")
 
-def set_field(text: str, section: str, field: str, value: str, *, uncomment: bool = False) -> str:
+def set_field(
+    text: str, section: str, field: str, value: str, *, insert_if_missing: bool = False
+) -> str:
     updated, count = re.subn(
         rf"(?m)^({section}:\n(?:  .*\n)*?  {field}:) .+$",
         lambda m: f"{m[1]} {value}",
@@ -277,10 +285,17 @@ def set_field(text: str, section: str, field: str, value: str, *, uncomment: boo
     )
     if count == 1:
         return updated
-    if uncomment:
+    if insert_if_missing:
         updated, count = re.subn(
             rf"(?m)^({section}:\n(?:  .*\n)*?)  # {field}:.*$",
             lambda m: f"{m[1]}  {field}: {value}",
+            text,
+        )
+        if count == 1:
+            return updated
+        updated, count = re.subn(
+            rf"(?m)^({section}:\n)",
+            lambda m: f"{m[1]}  {field}: {value}\n",
             text,
         )
         if count == 1:
@@ -298,7 +313,7 @@ if os.environ["_KS_VISION_MODEL"]:
     contents = set_field(contents, "vision", "model", quote(os.environ["_KS_VISION_MODEL"]))
 if os.environ["_KS_VISION_API_KEY"]:
     contents = set_field(
-        contents, "vision", "api_key", quote(os.environ["_KS_VISION_API_KEY"]), uncomment=True
+        contents, "vision", "api_key", quote(os.environ["_KS_VISION_API_KEY"]), insert_if_missing=True
     )
 for section, env_key in (
     ("stt", "_KS_STT"),
@@ -317,6 +332,29 @@ PY
   mkdir -p "$(dirname "$CONFIG")"
   printf '%s\n' "$contents" | write_if_changed "$CONFIG" 0640 root:keystone
 }
+
+if [ "${KEYSTONE_INSTALL_LIB_ONLY:-0}" = 1 ]; then
+  return 0
+fi
+
+REPO_URL=https://github.com/seeARMS/keystone.git
+APP_DIR=/opt/keystone
+SRC_DIR=$APP_DIR/src
+VENV=$APP_DIR/venv
+CONFIG=/etc/keystone/config.yaml
+UNIT=/etc/systemd/system/keystone.service
+# Keystone runs as the `keystone` user and connects over the local socket as the
+# `keystone` role to set the password Protect rotates for its search database
+# (device.sync_postgres_password). PostgreSQL only lets a role with CREATEROLE and
+# ADMIN on `unifi-protect` do that, so the role is not a superuser but can take over
+# `unifi-protect`.
+ADMIN_URL="postgresql:///postgres?host=/var/run/postgresql"
+
+if [ -n "${KEYSTONE_SETUP_ENV:-}" ] && [ -f "$KEYSTONE_SETUP_ENV" ]; then
+  # shellcheck source=/dev/null
+  . "$KEYSTONE_SETUP_ENV"
+  rm -f "$KEYSTONE_SETUP_ENV"
+fi
 
 pg() { (cd / && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -qtA "$@"); }
 
@@ -475,13 +513,19 @@ say "$version is running on $ip"
 env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<'PY'
 import sys
 from keystone.config import load_config
+from keystone.vlm import VisionClient
 
 config_path, ip = sys.argv[1], sys.argv[2]
 c = load_config()
-vision_on = c.vision.provider.lower() != "disabled" and bool(c.vision.model)
+vision_on = VisionClient(c.vision).enabled
+emb_backend = (c.embeddings.backend or "clip").lower()
+emb_label = "CLIP" if emb_backend == "clip" else emb_backend
 
 print(f"\nWhat's enabled (edit {config_path} anytime):")
-print("  ✓ Find Anything search        (CLIP on CPU)")
+if c.embeddings.enabled:
+    print(f"  ✓ Find Anything search        ({emb_label} embeddings)")
+else:
+    print(f"  ✗ Find Anything search        (off — set embeddings.enabled: true in {config_path})")
 if vision_on:
     print(f"  ✓ Event descriptions          ({c.vision.provider} / {c.vision.model})")
 else:
@@ -491,28 +535,32 @@ print(
     if c.stt.enabled
     else f"  ✗ Speech-to-Text transcripts  (off — set stt.enabled: true in {config_path})"
 )
-print(
-    "  ✓ License plate recognition   (local OCR)"
-    if c.lpr.enabled
-    else f"  ✗ License plate recognition   (off — set lpr.enabled: true in {config_path})"
-)
+if c.lpr.enabled and c.lpr.native_protect:
+    print("  ✓ License plate recognition   (local OCR; feeds Protect Known Vehicles)")
+elif c.lpr.enabled:
+    print("  ✓ License plate recognition   (local OCR; captions only — native_protect is off)")
+else:
+    print(f"  ✗ License plate recognition   (off — set lpr.enabled: true in {config_path})")
 print(
     "  ✓ Enhance Face                (GFPGAN; loads on demand)"
     if c.enhance.enabled
     else f"  ✗ Enhance Face                (off — set enhance.enabled: true in {config_path})"
 )
-print(
-    "  ✓ Face recognition            (InsightFace; feeds Protect Faces)"
-    if c.faces.enabled
-    else f"  ✗ Face recognition            (off — set faces.enabled: true in {config_path})"
-)
+if c.faces.enabled and c.faces.native_protect:
+    print("  ✓ Face recognition            (InsightFace; feeds Protect Faces)")
+elif c.faces.enabled:
+    print("  ✓ Face recognition            (InsightFace; captions only — native_protect is off)")
+else:
+    print(f"  ✗ Face recognition            (off — set faces.enabled: true in {config_path})")
 print(
     "  ✓ Virtual AI Port             (for ONVIF / Scrypted / legacy UniFi cameras)"
     if c.aiport.enabled
     else f"  ✗ Virtual AI Port             (off — set aiport.enabled: true in {config_path})"
 )
 
-intel = ["Basic Object Recognition"]
+intel = []
+if c.embeddings.enabled or vision_on:
+    intel.append("Basic Object Recognition")
 if vision_on:
     intel.append("AI Summary")
 if c.stt.enabled:
@@ -522,16 +570,23 @@ print("\nNext steps in UniFi Protect:")
 print('  1. Open UniFi Devices and adopt the AI Key "keystone" (ubnt / ubnt).')
 if c.aiport.enabled:
     print("     Also adopt the AI Port and pair your ONVIF / legacy UniFi cameras to it.")
-print(f"  2. Open Settings → Intelligence and enable: {', '.join(intel)}.")
-if not vision_on:
-    print(f"     (Event descriptions are disabled until you configure vision.* in {config_path} and enable AI Summary.)")
+step = 2
+if intel:
+    print(f"  {step}. Open Settings → Intelligence and enable: {', '.join(intel)}.")
+    if not vision_on:
+        print(f"     (Event descriptions are disabled until you configure vision.* in {config_path} and enable AI Summary.)")
+    step += 1
+elif not vision_on:
+    print(f"  {step}. Event descriptions are disabled until you configure vision.* in {config_path} and enable AI Summary.")
+    step += 1
+
 legacy = []
-if c.faces.enabled:
+if c.faces.enabled and c.faces.native_protect:
     legacy.append("Face Recognition")
-if c.lpr.enabled:
+if c.lpr.enabled and c.lpr.native_protect:
     legacy.append("License Plate Recognition")
 if legacy:
-    print(f"  3. On G4/G5 cameras, enable Legacy Camera Enhancement → {' and '.join(legacy)}.")
+    print(f"  {step}. On G4/G5 cameras, enable Legacy Camera Enhancement → {' and '.join(legacy)}.")
 
 print(f"""
 Apply config changes: systemctl restart keystone

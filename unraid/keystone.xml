@@ -13,7 +13,7 @@
 &#xD;
 Give the container its own IP address on your LAN (Network Type br0 with a fixed IP), since Protect expects Keystone's ports, including 443 and 8080, at one address. Set your Protect controller's IP below, pick which features you want, then adopt the AI Key in UniFi Protect under UniFi Devices and enable Basic Object Recognition, AI Summary (if you set a vision server), and Speech-to-Text under Protect → Settings → Intelligence.&#xD;
 &#xD;
-Find Anything, Speech-to-Text, License Plates, and Enhance Face are on by default in this template; Face Recognition (InsightFace non-commercial weights) and the virtual AI Port are opt-in below. Event descriptions require a vision server (Ollama, OpenAI-compatible, OpenAI, or Anthropic); leaving the vision URL blank disables descriptions while Find Anything search still works.&#xD;
+Find Anything, Speech-to-Text, License Plates, and Enhance Face are on by default in this template; Face Recognition (InsightFace non-commercial weights) and the virtual AI Port are opt-in below. Event descriptions require a vision server (Ollama, OpenAI-compatible, OpenAI, or Anthropic); set Vision provider to disabled (or leave the vision URL blank with the default Ollama provider) to skip descriptions while Find Anything search still works.&#xD;
 &#xD;
 This image includes the PostgreSQL search database Protect uses for Find Anything. Everything is stored under the appdata path. Other settings are in config.yaml there; the fields below override it.</Overview>
   <Category>HomeAutomation: Security: Tools:Utilities</Category>

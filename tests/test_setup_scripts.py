@@ -263,6 +263,55 @@ def test_compose_setup_from_env_with_features_and_cloud_provider(
     assert config.aiport.enabled is True
 
 
+def test_compose_setup_cloud_ignores_legacy_ollama_url_and_requires_api_key(
+    setup_compose, tmp_path, monkeypatch
+):
+    # C1: legacy KEYSTONE_OLLAMA_URL must not receive cloud credentials.
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "openai")
+        setup_vars.setenv("KEYSTONE_VISION_API_KEY", "sk-cloud-secret")
+        setup_vars.setenv("KEYSTONE_OLLAMA_URL", "http://192.0.2.99:11434")
+        setup_compose.main()
+
+    config = load_config(tmp_path / "config.yaml")
+    assert config.vision.provider == "openai"
+    assert config.vision.base_url == "https://api.openai.com/v1"
+    assert config.vision.api_key == "sk-cloud-secret"
+
+    # C4: non-interactive cloud provider without an API key fails fast.
+    (tmp_path / "config.yaml").unlink()
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "openai")
+        with pytest.raises(SystemExit, match="KEYSTONE_VISION_API_KEY is required"):
+            setup_compose.main()
+    assert not (tmp_path / "config.yaml").exists()
+
+
+def test_compose_setup_inserts_api_key_when_template_lacks_it_and_reports_template_model(
+    setup_compose, tmp_path, monkeypatch, capsys
+):
+    # C3 + C7: older template (like v0.1.1) with no api_key comment and a custom default model.
+    template = (tmp_path / "config.example.yaml").read_text(encoding="utf-8")
+    template = "\n".join(line for line in template.splitlines() if "api_key:" not in line) + "\n"
+    template = template.replace("  model: qwen3.5:9b", "  model: qwen3.5:4b", 1)
+    (tmp_path / "config.example.yaml").write_text(template, encoding="utf-8")
+
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "ollama")
+        setup_vars.setenv("KEYSTONE_VISION_BASE_URL", "http://192.0.2.30:11434")
+        setup_vars.setenv("KEYSTONE_VISION_API_KEY", "sk-inserted")
+        setup_compose.main()
+
+    config = load_config(tmp_path / "config.yaml")
+    assert config.vision.model == "qwen3.5:4b"
+    assert config.vision.api_key == "sk-inserted"
+    output = capsys.readouterr().out
+    assert "(ollama / qwen3.5:4b)" in output
+
+
 @pytest.mark.parametrize("script", ["install.sh", "proxmox-lxc.sh"])
 def test_shell_setup_syntax(script):
     subprocess.run(["bash", "-n", SCRIPTS / script], check=True)
@@ -278,12 +327,12 @@ def _make_fake_venv(tmp_path: Path) -> Path:
     return fake_venv
 
 
-def _extract_install_write_config() -> str:
-    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
-    _, start, tail = installer.partition("\nwrite_config() {\n")
-    body, end, _ = tail.partition("\n}\n")
-    assert start and end
-    return f"{start}{body}{end}"
+def _source_install_lib() -> str:
+    return (
+        f"KEYSTONE_INSTALL_LIB_ONLY=1\n"
+        f"source {shlex.quote(str(SCRIPTS / 'install.sh'))}\n"
+        f"unset KEYSTONE_INSTALL_LIB_ONLY\n"
+    )
 
 
 @pytest.mark.parametrize(("vision_env", "provider", "base_url"), VISION_ENV_CASES)
@@ -291,10 +340,11 @@ def test_install_config_generation(tmp_path, vision_env, provider, base_url):
     # Exercise the real writer against the repo template without running the system installer.
     config_path = tmp_path / "etc" / "keystone" / "config.yaml"
     harness = (
-        'die() { echo "$*" >&2; exit 1; }\n'
+        f"{_source_install_lib()}"
         'ask() { die "Unexpected setup prompt"; }\n'
+        'ask_secret() { die "Unexpected secret prompt"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
-        f"{_extract_install_write_config()}\nwrite_config"
+        "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
     subprocess.run(
@@ -324,10 +374,11 @@ def test_install_config_generation(tmp_path, vision_env, provider, base_url):
 def test_install_config_generation_with_feature_env_and_api_key(tmp_path):
     config_path = tmp_path / "etc" / "keystone" / "config.yaml"
     harness = (
-        'die() { echo "$*" >&2; exit 1; }\n'
+        f"{_source_install_lib()}"
         'ask() { die "Unexpected setup prompt"; }\n'
+        'ask_secret() { die "Unexpected secret prompt"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
-        f"{_extract_install_write_config()}\nwrite_config"
+        "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
     subprocess.run(
@@ -364,6 +415,62 @@ def test_install_config_generation_with_feature_env_and_api_key(tmp_path):
     assert config.aiport.enabled is True
 
 
+def test_install_config_generation_cloud_guards_and_missing_api_key_line(tmp_path):
+    # C1 + C3 + C4 in install.sh: ignore legacy KEYSTONE_OLLAMA_URL for cloud providers,
+    # insert api_key when template lacks it, and reject cloud provider without API key.
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    template = (REPO / "config.example.yaml").read_text(encoding="utf-8")
+    template = "\n".join(line for line in template.splitlines() if "api_key:" not in line) + "\n"
+    (src_dir / "config.example.yaml").write_text(template, encoding="utf-8")
+
+    config_path = tmp_path / "etc" / "keystone" / "config.yaml"
+    harness = (
+        f"{_source_install_lib()}"
+        'ask() { die "Unexpected setup prompt"; }\n'
+        'ask_secret() { die "Unexpected secret prompt"; }\n'
+        'write_if_changed() { cat > "$1"; }\n'
+        "write_config\n"
+    )
+    fake_venv = _make_fake_venv(tmp_path)
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", harness],
+        env={
+            **os.environ,
+            "VENV": str(fake_venv),
+            "SRC_DIR": str(src_dir),
+            "CONFIG": str(config_path),
+            "KEYSTONE_CONTROLLER_IP": CONTROLLER,
+            "KEYSTONE_VISION_PROVIDER": "anthropic",
+            "KEYSTONE_VISION_API_KEY": "sk-ant-key",
+            "KEYSTONE_OLLAMA_URL": "http://192.0.2.99:11434",
+        },
+        check=True,
+    )
+
+    config = load_config(config_path)
+    assert config.vision.provider == "anthropic"
+    assert config.vision.base_url == "https://api.anthropic.com/v1"
+    assert config.vision.api_key == "sk-ant-key"
+
+    missing_key = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", harness],
+        env={
+            **os.environ,
+            "VENV": str(fake_venv),
+            "SRC_DIR": str(src_dir),
+            "CONFIG": str(tmp_path / "etc" / "keystone" / "missing-key.yaml"),
+            "KEYSTONE_CONTROLLER_IP": CONTROLLER,
+            "KEYSTONE_VISION_PROVIDER": "openai",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_key.returncode != 0
+    assert "KEYSTONE_VISION_API_KEY is required" in missing_key.stderr
+
+
 def test_install_config_generation_interactive_defaults(tmp_path):
     config_path = tmp_path / "etc" / "keystone" / "config.yaml"
     answers_file = tmp_path / "answers.txt"
@@ -372,11 +479,12 @@ def test_install_config_generation_interactive_defaults(tmp_path):
         encoding="utf-8",
     )
     harness = (
-        'die() { echo "$*" >&2; exit 1; }\n'
+        f"{_source_install_lib()}"
         'exec 3<"$ANSWERS_FILE"\n'
         'ask() { local line=""; IFS= read -r line <&3 || true; printf "%s" "$line"; }\n'
+        'ask_secret() { ask "$1"; }\n'
         'write_if_changed() { cat > "$1"; }\n'
-        f"{_extract_install_write_config()}\nwrite_config"
+        "write_config\n"
     )
     fake_venv = _make_fake_venv(tmp_path)
     result = subprocess.run(
@@ -481,6 +589,35 @@ def test_install_post_start_summary_reflects_config(tmp_path):
     assert "✗ Virtual AI Port" in result.stdout
     assert "Basic Object Recognition, Speech-to-Text" in result.stdout
     assert "Legacy Camera Enhancement → License Plate Recognition" in result.stdout
+
+    # C6: existing install with embeddings disabled and native_protect disabled.
+    config_path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        f'controller:\n  host: "{CONTROLLER}"\n'
+        'device:\n  advertise_ip: "192.0.2.11"\n'
+        "embeddings:\n  enabled: false\n"
+        "vision:\n  provider: disabled\n"
+        "lpr:\n  enabled: true\n  native_protect: false\n"
+        "faces:\n  enabled: true\n  native_protect: false\n",
+        encoding="utf-8",
+    )
+    result_custom = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", f"{start}{tail}"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(REPO / "src"),
+            "VENV": str(fake_venv),
+            "CONFIG": str(config_path),
+            "ip": "192.0.2.50",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "✗ Find Anything search" in result_custom.stdout
+    assert "captions only — native_protect is off" in result_custom.stdout
+    assert "Legacy Camera Enhancement" not in result_custom.stdout
+    assert "Basic Object Recognition" not in result_custom.stdout
 
 
 @pytest.mark.parametrize(

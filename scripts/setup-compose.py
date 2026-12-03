@@ -150,18 +150,39 @@ def yaml_quote(value: str) -> str:
 
 
 def set_yaml_field(
-    contents: str, section: str, field: str, value: str, *, uncomment: bool = False
+    contents: str, section: str, field: str, value: str, *, insert_if_missing: bool = False
 ) -> str:
     pattern = rf"(?m)^({section}:\n(?:  .*\n)*?  {field}:) .+$"
     updated, count = re.subn(pattern, lambda m: f"{m[1]} {value}", contents)
     if count == 1:
         return updated
-    if uncomment:
+    if insert_if_missing:
         commented = rf"(?m)^({section}:\n(?:  .*\n)*?)  # {field}:.*$"
         updated, count = re.subn(commented, lambda m: f"{m[1]}  {field}: {value}", contents)
         if count == 1:
             return updated
+        inserted = rf"(?m)^({section}:\n)"
+        updated, count = re.subn(inserted, lambda m: f"{m[1]}  {field}: {value}\n", contents)
+        if count == 1:
+            return updated
     raise SystemExit(f"Could not find {section}.{field} in config.example.yaml.")
+
+
+def get_yaml_field(contents: str, section: str, field: str) -> str | None:
+    match = re.search(rf"(?m)^{section}:\n(?:  .*\n)*?  {field}:[ \t]+(.+?)(?:[ \t]+#.*)?$", contents)
+    if not match:
+        return None
+    raw = match.group(1).strip()
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        try:
+            decoded = json.loads(raw)
+        except ValueError:
+            return raw
+        if isinstance(decoded, str):
+            return decoded
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        return raw[1:-1].replace("''", "'")
+    return raw
 
 
 def parse_bool_env(name: str, raw: str) -> bool:
@@ -223,7 +244,12 @@ def _has_vision_env(environ: Mapping[str, str]) -> bool:
 def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
     if _has_vision_env(environ):
         raw_provider = environ.get("KEYSTONE_VISION_PROVIDER", "").strip().lower()
-        raw_url = environ.get("KEYSTONE_VISION_BASE_URL", environ.get("KEYSTONE_OLLAMA_URL"))
+        # Only fall back to legacy KEYSTONE_OLLAMA_URL when using Ollama (or default provider),
+        # never for cloud/OpenAI-compatible providers so cloud keys can't leak to an Ollama URL.
+        if raw_provider in {"", "ollama"}:
+            raw_url = environ.get("KEYSTONE_VISION_BASE_URL", environ.get("KEYSTONE_OLLAMA_URL"))
+        else:
+            raw_url = environ.get("KEYSTONE_VISION_BASE_URL")
         url = raw_url.strip() if raw_url is not None else ""
         model = environ.get("KEYSTONE_VISION_MODEL", "").strip()
         api_key = environ.get("KEYSTONE_VISION_API_KEY", "").strip() or None
@@ -236,6 +262,10 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
         if raw_provider == "disabled":
             return VisionChoice(provider="disabled"), False
         if raw_provider in CLOUD_BASE_URLS:
+            if not api_key:
+                raise SystemExit(
+                    f"KEYSTONE_VISION_API_KEY is required when KEYSTONE_VISION_PROVIDER is {raw_provider!r}."
+                )
             resolved_url = _validate_url(url) if url else CLOUD_BASE_URLS[raw_provider]
             return (
                 VisionChoice(
@@ -371,16 +401,18 @@ def render_config(
         contents = set_yaml_field(contents, "vision", "model", yaml_quote(vision.model))
     if vision.api_key:
         contents = set_yaml_field(
-            contents, "vision", "api_key", yaml_quote(vision.api_key), uncomment=True
+            contents, "vision", "api_key", yaml_quote(vision.api_key), insert_if_missing=True
         )
     for section, enabled in features.items():
         contents = set_yaml_field(contents, section, "enabled", "true" if enabled else "false")
     return contents
 
 
-def print_summary(vision: VisionChoice, features: Mapping[str, bool]) -> None:
+def print_summary(
+    vision: VisionChoice, features: Mapping[str, bool], *, written_model: str | None = None
+) -> None:
     vision_on = vision.provider != "disabled"
-    vision_model = vision.model or DEFAULT_MODELS.get(vision.provider, "qwen3.5:9b")
+    vision_model = vision.model or written_model or DEFAULT_MODELS.get(vision.provider, "qwen3.5:9b")
     rows = (
         (True, "Find Anything search", "CLIP on CPU", ""),
         (
@@ -493,6 +525,7 @@ def main(target: Path | None = None) -> None:
 
     vision: VisionChoice | None = None
     features: dict[str, bool] | None = None
+    written_model: str | None = None
     if not config.exists():
         example_path = work_dir / "config.example.yaml"
         if example_path.is_file():
@@ -505,6 +538,7 @@ def main(target: Path | None = None) -> None:
         interactive = not saw_eof and not (env_controller and env_vision)
         features = resolve_features(os.environ, interactive=interactive)
         contents = render_config(template, controller, vision, features)
+        written_model = get_yaml_field(contents, "vision", "model")
         create_file(config, contents)
 
     compose_file = work_dir / "docker-compose.yml"
@@ -523,7 +557,7 @@ def main(target: Path | None = None) -> None:
     subprocess.run([*privileged, "chgrp", env["KEYSTONE_CONFIG_GID"], config], check=True)
     subprocess.run([*privileged, "chmod", "0640", config], check=True)
     if vision is not None and features is not None:
-        print_summary(vision, features)
+        print_summary(vision, features, written_model=written_model)
     else:
         print("Existing config.yaml kept. Run docker compose up -d to start Keystone.")
 

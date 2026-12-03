@@ -4,9 +4,9 @@
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/proxmox-lxc.sh)"
 #
-# It asks for your UniFi Protect controller's IP, optional vision model, and which
-# optional features to enable, creates the container (2 cores, 4–6 GiB RAM, 16 GiB
-# disk), and runs scripts/install.sh inside it.
+# It downloads scripts/install.sh, asks for your UniFi Protect controller's IP,
+# optional vision model, and which optional features to enable, creates the
+# container (2 cores, 4–6 GiB RAM, 16 GiB disk), and runs install.sh inside it.
 # To update Keystone later, run install.sh again inside the container.
 #
 # Optional environment variables (for non-interactive installs):
@@ -21,57 +21,22 @@
 #   KEYSTONE_VISION_PROVIDER  ollama | openai-compatible | openai | anthropic | disabled
 #   KEYSTONE_VISION_BASE_URL  Vision server URL (empty disables event descriptions)
 #   KEYSTONE_VISION_MODEL     Vision model name
-#   KEYSTONE_VISION_API_KEY   API key for cloud or authenticated vision endpoints
-#   KEYSTONE_OLLAMA_URL       Legacy fallback for KEYSTONE_VISION_BASE_URL when unset
+#   KEYSTONE_VISION_API_KEY   API key (required for openai/anthropic; optional for openai-compatible)
+#   KEYSTONE_OLLAMA_URL       Legacy fallback for KEYSTONE_VISION_BASE_URL when using Ollama
 #   KEYSTONE_STT_ENABLED      true/false — Speech-to-Text transcripts (interactive default: Y)
 #   KEYSTONE_LPR_ENABLED      true/false — License plate recognition (interactive default: Y)
 #   KEYSTONE_ENHANCE_ENABLED  true/false — Enhance Face with GFPGAN (interactive default: Y)
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
-#   KEYSTONE_REF              Git tag or branch passed to install.sh
+#   KEYSTONE_REF              Git tag or branch of Keystone passed to install.sh
+#   KEYSTONE_INSTALL_URL      Override URL for scripts/install.sh (default: main)
+#   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh instead of downloading
 set -euo pipefail
 
-INSTALL_URL=https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh
+INSTALL_URL=${KEYSTONE_INSTALL_URL:-https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh}
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\nError: %s\n' "$*" >&2; exit 1; }
-
-ask() {  # ask PROMPT: prints the answer, read from the terminal
-  [ -r /dev/tty ] || die "No terminal to ask on. Set the KEYSTONE_* variables described at the top of this script."
-  local answer
-  read -r -p "$1" answer </dev/tty
-  printf '%s' "$answer"
-}
-
-ask_secret() {  # ask_secret PROMPT: reads a secret without echoing it
-  [ -r /dev/tty ] || die "No terminal to ask on. Set the KEYSTONE_* variables described at the top of this script."
-  local answer
-  read -r -s -p "$1" answer </dev/tty
-  printf '\n' >/dev/tty
-  printf '%s' "$answer"
-}
-
-parse_bool() {
-  case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
-    1 | true | yes | on | y) printf 'true' ;;
-    0 | false | no | off | n) printf 'false' ;;
-    *) die "Invalid boolean for $1: '$2' (expected true or false)." ;;
-  esac
-}
-
-ask_yn() {
-  local prompt=$1 default=$2 hint answer
-  if [ "$default" = true ]; then hint="Y/n"; else hint="y/N"; fi
-  while true; do
-    answer=$(ask "  $prompt [$hint]: ")
-    case "$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')" in
-      "") printf '%s' "$default"; return 0 ;;
-      y | yes) printf 'true'; return 0 ;;
-      n | no) printf 'false'; return 0 ;;
-      *) printf '  Please enter y or n.\n' >&2 ;;
-    esac
-  done
-}
 
 first_storage() {  # first_storage CONTENT PREFERRED: an active storage for CONTENT
   local all
@@ -82,159 +47,42 @@ first_storage() {  # first_storage CONTENT PREFERRED: an active storage for CONT
 command -v pct >/dev/null || die "Run this on a Proxmox VE host. Inside a container or VM, use install.sh instead."
 [ "$(id -u)" -eq 0 ] || die "Run this as root."
 
+case "$INSTALL_URL" in http://* | https://*) ;; *) die "Invalid KEYSTONE_INSTALL_URL: '$INSTALL_URL'." ;; esac
+
 ctid=${KEYSTONE_CTID:-$(pvesh get /cluster/nextid)}
 storage=${KEYSTONE_STORAGE:-$(first_storage rootdir local-lvm)}
 template_storage=$(first_storage vztmpl local)
 [ -n "$storage" ] || die "No active storage holds containers. Set KEYSTONE_STORAGE."
 [ -n "$template_storage" ] || die "No active storage holds container templates."
 
-env_controller=0
-env_vision=0
-if [ -n "${KEYSTONE_CONTROLLER_IP:-}" ]; then
-  env_controller=1
-  controller=$KEYSTONE_CONTROLLER_IP
-else
-  controller=$(ask "UniFi Protect controller IPv4 address: ")
-fi
-python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
-  die "Enter a single IPv4 address for the Protect controller (got '$controller')."
-
-vision_provider=""
-vision_url=""
-vision_model=""
-vision_api_key=""
-if [ "${KEYSTONE_VISION_PROVIDER+x}" = x ] || [ "${KEYSTONE_VISION_BASE_URL+x}" = x ] || [ "${KEYSTONE_OLLAMA_URL+x}" = x ]; then
-  env_vision=1
-  vision_provider=$(printf '%s' "${KEYSTONE_VISION_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')
-  vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-}}
-  vision_model=${KEYSTONE_VISION_MODEL:-}
-  vision_api_key=${KEYSTONE_VISION_API_KEY:-}
-  case "$vision_provider" in
-    "" | ollama | openai-compatible | openai | anthropic | disabled) ;;
-    *) die "Invalid KEYSTONE_VISION_PROVIDER: '$vision_provider'." ;;
-  esac
-  if [ "$vision_provider" = disabled ]; then
-    vision_url=""
-    vision_model=""
-    vision_api_key=""
-  elif [ "$vision_provider" = openai ] || [ "$vision_provider" = anthropic ]; then
-    if [ -z "$vision_url" ]; then
-      if [ "$vision_provider" = openai ]; then
-        vision_url="https://api.openai.com/v1"
-      else
-        vision_url="https://api.anthropic.com/v1"
-      fi
-    fi
-    if [ -z "$vision_model" ]; then
-      if [ "$vision_provider" = openai ]; then
-        vision_model="gpt-4o-mini"
-      else
-        vision_model="claude-haiku-4-5"
-      fi
-    fi
-  elif [ -z "$vision_url" ]; then
-    vision_provider="disabled"
-  else
-    vision_provider=${vision_provider:-ollama}
-  fi
-else
-  printf '\nEvent descriptions (AI Summary in Protect) need a vision model:\n'
-  printf '  1) Ollama (local/LAN server)\n'
-  printf '  2) OpenAI-compatible (LM Studio, oMLX, llama.cpp, vLLM)\n'
-  printf '  3) OpenAI API (cloud)\n'
-  printf '  4) Anthropic API (cloud)\n'
-  printf '  5) Skip for now (Find Anything search still works without descriptions)\n'
-  choice=$(ask "Vision provider [1-5, default 1]: ")
-  case "$choice" in
-    http://* | https://*)
-      vision_provider="ollama"
-      vision_url=$choice
-      vision_model=$(ask "  Vision model [qwen3.5:9b]: ")
-      vision_model=${vision_model:-qwen3.5:9b}
-      ;;
-    "" | 1 | ollama | OLLAMA)
-      vision_url=$(ask "  Ollama URL (e.g. http://192.0.2.20:11434; Enter to skip descriptions): ")
-      if [ -n "$vision_url" ]; then
-        vision_provider="ollama"
-        vision_model=$(ask "  Vision model [qwen3.5:9b]: ")
-        vision_model=${vision_model:-qwen3.5:9b}
-      else
-        vision_provider="disabled"
-      fi
-      ;;
-    2 | openai-compatible | OPENAI-COMPATIBLE)
-      vision_url=$(ask "  Server base URL (e.g. http://192.0.2.20:1234/v1; Enter to skip descriptions): ")
-      if [ -n "$vision_url" ]; then
-        vision_provider="openai-compatible"
-        vision_model=$(ask "  Model ID served by your server: ")
-        [ -n "$vision_model" ] || die "Enter the model ID served by your OpenAI-compatible server."
-        vision_api_key=$(ask_secret "  API key (Enter if not required): ")
-      else
-        vision_provider="disabled"
-      fi
-      ;;
-    3 | openai | OPENAI)
-      vision_api_key=$(ask_secret "  OpenAI API key (Enter to skip descriptions): ")
-      if [ -n "$vision_api_key" ]; then
-        vision_provider="openai"
-        vision_url="https://api.openai.com/v1"
-        vision_model=$(ask "  OpenAI model [gpt-4o-mini]: ")
-        vision_model=${vision_model:-gpt-4o-mini}
-      else
-        vision_provider="disabled"
-      fi
-      ;;
-    4 | anthropic | ANTHROPIC)
-      vision_api_key=$(ask_secret "  Anthropic API key (Enter to skip descriptions): ")
-      if [ -n "$vision_api_key" ]; then
-        vision_provider="anthropic"
-        vision_url="https://api.anthropic.com/v1"
-        vision_model=$(ask "  Anthropic model [claude-haiku-4-5]: ")
-        vision_model=${vision_model:-claude-haiku-4-5}
-      else
-        vision_provider="disabled"
-      fi
-      ;;
-    5 | skip | SKIP | disabled | DISABLED | none | NONE)
-      vision_provider="disabled"
-      ;;
-    *)
-      die "Enter 1-5 to choose a vision provider (or 5 to skip descriptions)."
-      ;;
-  esac
-fi
-case "$vision_url" in "" | http://* | https://*) ;; *) die "The vision server URL must start with http:// or https://." ;; esac
-
-interactive=1
-if [ "$env_controller" = 1 ] && [ "$env_vision" = 1 ]; then
-  interactive=0
-fi
-
-if [ "$interactive" = 1 ] && {
-  [ -z "${KEYSTONE_STT_ENABLED:-}" ] || [ -z "${KEYSTONE_LPR_ENABLED:-}" ] ||
-  [ -z "${KEYSTONE_ENHANCE_ENABLED:-}" ] || [ -z "${KEYSTONE_FACES_ENABLED:-}" ] ||
-  [ -z "${KEYSTONE_AIPORT_ENABLED:-}" ]
-}; then
-  printf '\nOptional features (run locally on CPU; change anytime in config.yaml):\n' >&2
-fi
-
-resolve_feature() {
-  local env_name=$1 default_yn=$2 label=$3
-  local raw=${!env_name-}
-  if [ -n "$raw" ]; then
-    parse_bool "$env_name" "$raw"
-  elif [ "$interactive" = 1 ]; then
-    ask_yn "$label" "$default_yn"
-  else
-    printf 'false'
+installer=""
+setup_env=""
+created_ct=0
+cleanup() {
+  rm -f "${installer:-}" "${setup_env:-}"
+  if [ "$created_ct" = 1 ]; then
+    pct exec "$ctid" -- rm -f /root/.keystone-setup.env >/dev/null 2>&1 || true
   fi
 }
+trap cleanup EXIT
 
-stt_enabled=$(resolve_feature KEYSTONE_STT_ENABLED true "Speech-to-Text event transcripts (local Whisper, ~0.3 GB RAM; transcribes camera mic audio)")
-lpr_enabled=$(resolve_feature KEYSTONE_LPR_ENABLED true "License plate recognition (local OCR, ~0.15 GB RAM; adds plates to Known Vehicles)")
-enhance_enabled=$(resolve_feature KEYSTONE_ENHANCE_ENABLED true "Enhance Face (GFPGAN; loads only when you click Enhance in Protect)")
-faces_enabled=$(resolve_feature KEYSTONE_FACES_ENABLED false "Face recognition (InsightFace weights — non-commercial research license; ~0.4 GB RAM; check local biometric laws)")
-aiport_enabled=$(resolve_feature KEYSTONE_AIPORT_ENABLED false "Virtual AI Port for third-party ONVIF / Scrypted / legacy UniFi cameras (binds port 443)")
+installer=$(mktemp)
+if [ -n "${KEYSTONE_INSTALL_SCRIPT:-}" ]; then
+  cp "$KEYSTONE_INSTALL_SCRIPT" "$installer"
+else
+  curl -fsSL "$INSTALL_URL" -o "$installer"
+fi
+
+# Verify the downloaded installer supports library mode before sourcing it on the host.
+grep -q 'KEYSTONE_INSTALL_LIB_ONLY' "$installer" ||
+  die "Downloaded install.sh does not match this proxmox-lxc.sh version. Set KEYSTONE_INSTALL_URL or KEYSTONE_INSTALL_SCRIPT to a matching install.sh."
+
+# Reuse install.sh's shared setup wizard so prompts, defaults, and validation stay in one place.
+KEYSTONE_INSTALL_LIB_ONLY=1
+# shellcheck source=scripts/install.sh
+source "$installer"
+unset KEYSTONE_INSTALL_LIB_ONLY
+keystone_collect_setup python3
 
 default_memory=4096
 if [ "$faces_enabled" = true ] || [ "$aiport_enabled" = true ]; then
@@ -259,6 +107,7 @@ pct create "$ctid" "$template_storage:vztmpl/$template" \
   --hostname keystone --unprivileged 1 --features nesting=1 --onboot 1 \
   --cores 2 --memory "$memory" --swap 512 --rootfs "$storage:16" --net0 "$net" \
   --tags keystone --description "Keystone, a virtual AI Key and AI Port for UniFi Protect: https://github.com/seeARMS/keystone" >/dev/null
+created_ct=1
 pct start "$ctid"
 for _ in $(seq 30); do
   pct exec "$ctid" -- getent hosts deb.debian.org >/dev/null 2>&1 && break
@@ -268,16 +117,6 @@ pct exec "$ctid" -- getent hosts deb.debian.org >/dev/null 2>&1 ||
   die "Container $ctid has no network. Check its bridge, VLAN and DHCP, then run install.sh inside it."
 
 say "Installing Keystone in container $ctid"
-installer=""
-setup_env=""
-cleanup() {
-  rm -f "${installer:-}" "${setup_env:-}"
-  pct exec "$ctid" -- rm -f /root/.keystone-setup.env >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-
-installer=$(mktemp)
-curl -fsSL "$INSTALL_URL" -o "$installer"
 pct push "$ctid" "$installer" /root/keystone-install.sh --perms 0755
 
 setup_env=$(umask 077 && mktemp)
