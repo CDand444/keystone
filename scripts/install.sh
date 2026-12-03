@@ -8,13 +8,27 @@
 # its settings in /etc/keystone/config.yaml, and a `keystone` systemd service. Run it
 # again to update: it keeps your config, database and state.
 #
-# Optional environment variables:
-#   KEYSTONE_CONTROLLER_IP    UniFi Protect's IPv4 address (asked for on first install)
-#   KEYSTONE_VISION_BASE_URL  Ollama or OpenAI-compatible URL (empty disables event descriptions)
-#   KEYSTONE_OLLAMA_URL       Fallback for KEYSTONE_VISION_BASE_URL when unset
+# Optional environment variables (for non-interactive installs):
+#   KEYSTONE_CONTROLLER_IP    UniFi Protect's IPv4 address (asked on first install)
+#   KEYSTONE_VISION_PROVIDER  ollama | openai-compatible | openai | anthropic | disabled
+#   KEYSTONE_VISION_BASE_URL  Vision server URL (empty disables event descriptions for local providers)
+#   KEYSTONE_VISION_MODEL     Vision model name (default: qwen3.5:9b / gpt-4o-mini / claude-haiku-4-5)
+#   KEYSTONE_VISION_API_KEY   API key for cloud or authenticated vision endpoints
+#   KEYSTONE_OLLAMA_URL       Legacy fallback for KEYSTONE_VISION_BASE_URL when unset
+#   KEYSTONE_STT_ENABLED      true/false — Speech-to-Text event transcripts (interactive default: Y)
+#   KEYSTONE_LPR_ENABLED      true/false — License plate recognition (interactive default: Y)
+#   KEYSTONE_ENHANCE_ENABLED  true/false — Enhance Face with GFPGAN (interactive default: Y)
+#   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
+#   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
 set -euo pipefail
+
+if [ -n "${KEYSTONE_SETUP_ENV:-}" ] && [ -f "$KEYSTONE_SETUP_ENV" ]; then
+  # shellcheck source=/dev/null
+  . "$KEYSTONE_SETUP_ENV"
+  rm -f "$KEYSTONE_SETUP_ENV"
+fi
 
 REPO_URL=https://github.com/seeARMS/keystone.git
 APP_DIR=/opt/keystone
@@ -39,6 +53,14 @@ ask() {  # ask PROMPT: prints the answer, read from the terminal
   printf '%s' "$answer"
 }
 
+ask_secret() {  # ask_secret PROMPT: reads a secret without echoing it
+  [ -r /dev/tty ] || die "No terminal to ask on. Set the KEYSTONE_* variables described at the top of this script."
+  local answer
+  read -r -s -p "$1" answer </dev/tty
+  printf '\n' >/dev/tty
+  printf '%s' "$answer"
+}
+
 # write_if_changed DEST MODE OWNER: replace DEST with stdin; succeeds only if it changed.
 write_if_changed() {
   local tmp
@@ -53,37 +75,242 @@ write_if_changed() {
 }
 
 write_config() {
-  local controller vision_url contents
-  controller=${KEYSTONE_CONTROLLER_IP:-$(ask "UniFi Protect controller IPv4 address: ")}
+  local controller env_controller=0 env_vision=0 interactive=1
+  local vision_provider="" vision_url="" vision_model="" vision_api_key=""
+  local stt_enabled="" lpr_enabled="" enhance_enabled="" faces_enabled="" aiport_enabled=""
+  local choice contents
+
+  declare -F ask_secret >/dev/null || ask_secret() { ask "$1"; }
+
+  _parse_bool() {
+    case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
+      1 | true | yes | on | y) printf 'true' ;;
+      0 | false | no | off | n) printf 'false' ;;
+      *) die "Invalid boolean for $1: '$2' (expected true or false)." ;;
+    esac
+  }
+
+  _ask_yn() {
+    local prompt=$1 default=$2 hint answer
+    if [ "$default" = true ]; then hint="Y/n"; else hint="y/N"; fi
+    while true; do
+      answer=$(ask "  $prompt [$hint]: ")
+      case "$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')" in
+        "") printf '%s' "$default"; return 0 ;;
+        y | yes) printf 'true'; return 0 ;;
+        n | no) printf 'false'; return 0 ;;
+        *) printf '  Please enter y or n.\n' >&2 ;;
+      esac
+    done
+  }
+
+  if [ -n "${KEYSTONE_CONTROLLER_IP:-}" ]; then
+    env_controller=1
+    controller=$KEYSTONE_CONTROLLER_IP
+  else
+    controller=$(ask "UniFi Protect controller IPv4 address: ")
+  fi
   "$VENV/bin/python" -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
     die "Enter a single IPv4 address for the Protect controller (got '$controller')."
-  vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-$(ask "Ollama or OpenAI-compatible URL for event descriptions, e.g. http://192.0.2.20:11434 (Enter to disable descriptions for now): ")}}
+
+  if [ "${KEYSTONE_VISION_PROVIDER+x}" = x ] || [ "${KEYSTONE_VISION_BASE_URL+x}" = x ] || [ "${KEYSTONE_OLLAMA_URL+x}" = x ]; then
+    env_vision=1
+    vision_provider=$(printf '%s' "${KEYSTONE_VISION_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')
+    vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-}}
+    vision_model=${KEYSTONE_VISION_MODEL:-}
+    vision_api_key=${KEYSTONE_VISION_API_KEY:-}
+    case "$vision_provider" in
+      "" | ollama | openai-compatible | openai | anthropic | disabled) ;;
+      *) die "Invalid KEYSTONE_VISION_PROVIDER: '$vision_provider'." ;;
+    esac
+    if [ "$vision_provider" = disabled ]; then
+      vision_url=""
+      vision_model=""
+      vision_api_key=""
+    elif [ "$vision_provider" = openai ] || [ "$vision_provider" = anthropic ]; then
+      if [ -z "$vision_url" ]; then
+        if [ "$vision_provider" = openai ]; then
+          vision_url="https://api.openai.com/v1"
+        else
+          vision_url="https://api.anthropic.com/v1"
+        fi
+      fi
+      if [ -z "$vision_model" ]; then
+        if [ "$vision_provider" = openai ]; then
+          vision_model="gpt-4o-mini"
+        else
+          vision_model="claude-haiku-4-5"
+        fi
+      fi
+    elif [ -z "$vision_url" ]; then
+      vision_provider="disabled"
+    else
+      vision_provider=${vision_provider:-ollama}
+    fi
+  else
+    printf '\nEvent descriptions (AI Summary in Protect) need a vision model:\n' >&2
+    printf '  1) Ollama (local/LAN server)\n' >&2
+    printf '  2) OpenAI-compatible (LM Studio, oMLX, llama.cpp, vLLM)\n' >&2
+    printf '  3) OpenAI API (cloud)\n' >&2
+    printf '  4) Anthropic API (cloud)\n' >&2
+    printf '  5) Skip for now (Find Anything search still works without descriptions)\n' >&2
+    choice=$(ask "Vision provider [1-5, default 1]: ")
+    case "$choice" in
+      http://* | https://*)
+        vision_provider="ollama"
+        vision_url=$choice
+        vision_model=$(ask "  Vision model [qwen3.5:9b]: ")
+        vision_model=${vision_model:-qwen3.5:9b}
+        ;;
+      "" | 1 | ollama | OLLAMA)
+        vision_url=$(ask "  Ollama URL (e.g. http://192.0.2.20:11434; Enter to skip descriptions): ")
+        if [ -n "$vision_url" ]; then
+          vision_provider="ollama"
+          vision_model=$(ask "  Vision model [qwen3.5:9b]: ")
+          vision_model=${vision_model:-qwen3.5:9b}
+        else
+          vision_provider="disabled"
+        fi
+        ;;
+      2 | openai-compatible | OPENAI-COMPATIBLE)
+        vision_url=$(ask "  Server base URL (e.g. http://192.0.2.20:1234/v1; Enter to skip descriptions): ")
+        if [ -n "$vision_url" ]; then
+          vision_provider="openai-compatible"
+          vision_model=$(ask "  Model ID served by your server: ")
+          [ -n "$vision_model" ] || die "Enter the model ID served by your OpenAI-compatible server."
+          vision_api_key=$(ask_secret "  API key (Enter if not required): ")
+        else
+          vision_provider="disabled"
+        fi
+        ;;
+      3 | openai | OPENAI)
+        vision_api_key=$(ask_secret "  OpenAI API key (Enter to skip descriptions): ")
+        if [ -n "$vision_api_key" ]; then
+          vision_provider="openai"
+          vision_url="https://api.openai.com/v1"
+          vision_model=$(ask "  OpenAI model [gpt-4o-mini]: ")
+          vision_model=${vision_model:-gpt-4o-mini}
+        else
+          vision_provider="disabled"
+        fi
+        ;;
+      4 | anthropic | ANTHROPIC)
+        vision_api_key=$(ask_secret "  Anthropic API key (Enter to skip descriptions): ")
+        if [ -n "$vision_api_key" ]; then
+          vision_provider="anthropic"
+          vision_url="https://api.anthropic.com/v1"
+          vision_model=$(ask "  Anthropic model [claude-haiku-4-5]: ")
+          vision_model=${vision_model:-claude-haiku-4-5}
+        else
+          vision_provider="disabled"
+        fi
+        ;;
+      5 | skip | SKIP | disabled | DISABLED | none | NONE)
+        vision_provider="disabled"
+        ;;
+      *)
+        die "Enter 1-5 to choose a vision provider (or 5 to skip descriptions)."
+        ;;
+    esac
+  fi
+
   case "$vision_url" in "" | http://* | https://*) ;; *) die "The vision server URL must start with http:// or https://." ;; esac
 
-  contents=$("$VENV/bin/python" - "$SRC_DIR/config.example.yaml" "$controller" "$vision_url" <<'PY'
+  if [ "$env_controller" = 1 ] && [ "$env_vision" = 1 ]; then
+    interactive=0
+  fi
+
+  if [ "$interactive" = 1 ] && {
+    [ -z "${KEYSTONE_STT_ENABLED:-}" ] || [ -z "${KEYSTONE_LPR_ENABLED:-}" ] ||
+    [ -z "${KEYSTONE_ENHANCE_ENABLED:-}" ] || [ -z "${KEYSTONE_FACES_ENABLED:-}" ] ||
+    [ -z "${KEYSTONE_AIPORT_ENABLED:-}" ]
+  }; then
+    printf '\nOptional features (run locally on CPU; change anytime in config.yaml):\n' >&2
+  fi
+
+  _resolve_feature() {
+    local env_name=$1 default_yn=$2 label=$3
+    local raw=${!env_name-}
+    if [ -n "$raw" ]; then
+      _parse_bool "$env_name" "$raw"
+    elif [ "$interactive" = 1 ]; then
+      _ask_yn "$label" "$default_yn"
+    else
+      printf 'false'
+    fi
+  }
+
+  stt_enabled=$(_resolve_feature KEYSTONE_STT_ENABLED true "Speech-to-Text event transcripts (local Whisper, ~0.3 GB RAM; transcribes camera mic audio)")
+  lpr_enabled=$(_resolve_feature KEYSTONE_LPR_ENABLED true "License plate recognition (local OCR, ~0.15 GB RAM; adds plates to Known Vehicles)")
+  enhance_enabled=$(_resolve_feature KEYSTONE_ENHANCE_ENABLED true "Enhance Face (GFPGAN; loads only when you click Enhance in Protect)")
+  faces_enabled=$(_resolve_feature KEYSTONE_FACES_ENABLED false "Face recognition (InsightFace weights — non-commercial research license; ~0.4 GB RAM; check local biometric laws)")
+  aiport_enabled=$(_resolve_feature KEYSTONE_AIPORT_ENABLED false "Virtual AI Port for third-party ONVIF / Scrypted / legacy UniFi cameras (binds port 443)")
+
+  # Pass values via environment rather than argv so API keys stay out of process listings.
+  contents=$(
+    _KS_CONTROLLER="$controller" \
+    _KS_VISION_PROVIDER="$vision_provider" \
+    _KS_VISION_URL="$vision_url" \
+    _KS_VISION_MODEL="$vision_model" \
+    _KS_VISION_API_KEY="$vision_api_key" \
+    _KS_STT="$stt_enabled" \
+    _KS_LPR="$lpr_enabled" \
+    _KS_ENHANCE="$enhance_enabled" \
+    _KS_FACES="$faces_enabled" \
+    _KS_AIPORT="$aiport_enabled" \
+    "$VENV/bin/python" - "$SRC_DIR/config.example.yaml" <<'PY'
+import os
 import re
 import sys
 from pathlib import Path
 
 import yaml
 
-template, controller, vision_url = sys.argv[1:]
+template = sys.argv[1]
 contents = Path(template).read_text(encoding="utf-8")
-vision_field, vision_value = "provider", "disabled"
-if vision_url:
-    vision_field = "base_url"
-    vision_value = yaml.safe_dump(vision_url, default_style='"', width=float("inf")).strip()
-for section, field, value in (
-    ("controller", "host", f'"{controller}"'),
-    ("vision", vision_field, vision_value),
-):
-    contents, count = re.subn(
+
+def set_field(text: str, section: str, field: str, value: str, *, uncomment: bool = False) -> str:
+    updated, count = re.subn(
         rf"(?m)^({section}:\n(?:  .*\n)*?  {field}:) .+$",
-        lambda match: f"{match[1]} {value}",
-        contents,
+        lambda m: f"{m[1]} {value}",
+        text,
     )
-    if count != 1:
-        sys.exit(f"Could not set {section}.{field} from {template}.")
+    if count == 1:
+        return updated
+    if uncomment:
+        updated, count = re.subn(
+            rf"(?m)^({section}:\n(?:  .*\n)*?)  # {field}:.*$",
+            lambda m: f"{m[1]}  {field}: {value}",
+            text,
+        )
+        if count == 1:
+            return updated
+    sys.exit(f"Could not set {section}.{field} from {template}.")
+
+def quote(val: str) -> str:
+    return yaml.safe_dump(val, default_style='"', width=float("inf")).strip()
+
+contents = set_field(contents, "controller", "host", quote(os.environ["_KS_CONTROLLER"]))
+contents = set_field(contents, "vision", "provider", os.environ["_KS_VISION_PROVIDER"])
+if os.environ["_KS_VISION_URL"]:
+    contents = set_field(contents, "vision", "base_url", quote(os.environ["_KS_VISION_URL"]))
+if os.environ["_KS_VISION_MODEL"]:
+    contents = set_field(contents, "vision", "model", quote(os.environ["_KS_VISION_MODEL"]))
+if os.environ["_KS_VISION_API_KEY"]:
+    contents = set_field(
+        contents, "vision", "api_key", quote(os.environ["_KS_VISION_API_KEY"]), uncomment=True
+    )
+for section, env_key in (
+    ("stt", "_KS_STT"),
+    ("lpr", "_KS_LPR"),
+    ("enhance", "_KS_ENHANCE"),
+    ("faces", "_KS_FACES"),
+    ("aiport", "_KS_AIPORT"),
+):
+    contents = set_field(
+        contents, section, "enabled", "true" if os.environ[env_key] == "true" else "false"
+    )
+
 print(contents, end="")
 PY
   )
@@ -245,20 +472,70 @@ if ! $healthy; then
   die "$version is installed but didn't start. Check controller.host in $CONFIG, then: journalctl -u keystone -f"
 fi
 say "$version is running on $ip"
-if [ "$vision_provider" = disabled ]; then
-  echo "Event descriptions are disabled. Find Anything and detections work without a vision server."
-  echo "To enable descriptions later, set vision.provider, vision.base_url, and vision.model in $CONFIG."
-else
-  echo "Confirm vision.model in $CONFIG. For an OpenAI-compatible server, set vision.provider to openai-compatible."
-fi
-cat <<EOF
+env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<'PY'
+import sys
+from keystone.config import load_config
 
-Next:
-  1. In UniFi Protect, open UniFi Devices and adopt the AI Key named "keystone".
-  2. Optional: set aiport.enabled: true in $CONFIG to pair ONVIF cameras.
+config_path, ip = sys.argv[1], sys.argv[2]
+c = load_config()
+vision_on = c.vision.provider.lower() != "disabled" and bool(c.vision.model)
 
+print(f"\nWhat's enabled (edit {config_path} anytime):")
+print("  ✓ Find Anything search        (CLIP on CPU)")
+if vision_on:
+    print(f"  ✓ Event descriptions          ({c.vision.provider} / {c.vision.model})")
+else:
+    print(f"  ✗ Event descriptions          (off — set vision.provider, base_url, and model in {config_path})")
+print(
+    "  ✓ Speech-to-Text transcripts  (local Whisper; transcribes camera mic audio)"
+    if c.stt.enabled
+    else f"  ✗ Speech-to-Text transcripts  (off — set stt.enabled: true in {config_path})"
+)
+print(
+    "  ✓ License plate recognition   (local OCR)"
+    if c.lpr.enabled
+    else f"  ✗ License plate recognition   (off — set lpr.enabled: true in {config_path})"
+)
+print(
+    "  ✓ Enhance Face                (GFPGAN; loads on demand)"
+    if c.enhance.enabled
+    else f"  ✗ Enhance Face                (off — set enhance.enabled: true in {config_path})"
+)
+print(
+    "  ✓ Face recognition            (InsightFace; feeds Protect Faces)"
+    if c.faces.enabled
+    else f"  ✗ Face recognition            (off — set faces.enabled: true in {config_path})"
+)
+print(
+    "  ✓ Virtual AI Port             (for ONVIF / Scrypted / legacy UniFi cameras)"
+    if c.aiport.enabled
+    else f"  ✗ Virtual AI Port             (off — set aiport.enabled: true in {config_path})"
+)
+
+intel = ["Basic Object Recognition"]
+if vision_on:
+    intel.append("AI Summary")
+if c.stt.enabled:
+    intel.append("Speech-to-Text")
+
+print("\nNext steps in UniFi Protect:")
+print('  1. Open UniFi Devices and adopt the AI Key "keystone" (ubnt / ubnt).')
+if c.aiport.enabled:
+    print("     Also adopt the AI Port and pair your ONVIF / legacy UniFi cameras to it.")
+print(f"  2. Open Settings → Intelligence and enable: {', '.join(intel)}.")
+if not vision_on:
+    print(f"     (Event descriptions are disabled until you configure vision.* in {config_path} and enable AI Summary.)")
+legacy = []
+if c.faces.enabled:
+    legacy.append("Face Recognition")
+if c.lpr.enabled:
+    legacy.append("License Plate Recognition")
+if legacy:
+    print(f"  3. On G4/G5 cameras, enable Legacy Camera Enhancement → {' and '.join(legacy)}.")
+
+print(f"""
 Apply config changes: systemctl restart keystone
-Dashboard: ssh -L 8088:127.0.0.1:8088 root@$ip, then open http://127.0.0.1:8088
+Dashboard: ssh -L 8088:127.0.0.1:8088 root@{ip}, then open http://127.0.0.1:8088
 Logs:      journalctl -u keystone -f
-Update:    run this script again.
-EOF
+Update:    run this script again.""")
+PY
