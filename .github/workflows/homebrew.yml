@@ -56,6 +56,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
+      - name: Install Homebrew Python on Intel
+        if: runner.arch == 'X64'
+        # The Intel image ships python.org symlinks where Homebrew links its versioned commands.
+        run: brew install --overwrite python@3.13
       - name: Install, test and audit formula
         shell: bash
         run: |

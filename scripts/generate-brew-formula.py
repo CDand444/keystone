@@ -116,10 +116,14 @@ class Keystone < Formula
       cp wheel.cached_download, filename
       filename
     end
-    system python, "-m", "pip", "--python", libexec/"bin/python", "install",
-           "--no-index", "--no-deps", "--no-build-isolation", *wheels
-    system python, "-m", "pip", "--python", libexec/"bin/python", "install",
-           "--no-index", "--no-deps", "--no-build-isolation", "."
+    # A versioned Homebrew Python can be usable before its global pip is linked.
+    pip_wheel = "wheels/#{{resource("pip").downloader.basename}}"
+    wheels.delete(pip_wheel)
+    ENV.prepend_path "PYTHONPATH", buildpath/pip_wheel
+    pip_args = ["-m", "pip", "install", "--no-index", "--no-deps", "--no-build-isolation"]
+    venv_python = libexec/"bin/python"
+    system venv_python, *pip_args, *wheels
+    system venv_python, *pip_args, "."
     bin.install_symlink libexec/"bin/keystone"
     pkgshare.install "config.example.yaml"
     (etc/"keystone").mkpath
@@ -178,7 +182,7 @@ def main() -> None:
     with urlopen(url, timeout=60) as archive:
         digest = hashlib.file_digest(archive, "sha256").hexdigest()
 
-    build = project["build-system"]["requires"]
+    build = [*project["build-system"]["requires"], "pip"]
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt") as requirements:
         requirements.write("\n".join(build) + "\n")
         requirements.flush()
