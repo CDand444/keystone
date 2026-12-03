@@ -364,6 +364,8 @@ table inet keystone {
     ct state established,related accept
     ip saddr $controller tcp dport { 443, 5432, 8080 } accept
     ip saddr \$LAN4 udp dport 10001 accept
+    # Multicast discovery joins Ubiquiti's group; IGMP keeps switches forwarding it.
+    ip protocol igmp accept
     ip saddr \$LAN4 tcp dport 22 accept
     ip6 saddr \$LAN6 tcp dport 22 accept
     meta l4proto { icmp, ipv6-icmp } accept
@@ -374,6 +376,7 @@ table inet keystone {
     ct state established,related accept
     ip daddr \$LAN4 accept
     ip daddr 255.255.255.255 accept
+    ip daddr 224.0.0.0/4 accept
     ip6 daddr \$LAN6 accept
     ip6 daddr ff00::/8 accept
   }
