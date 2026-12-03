@@ -157,11 +157,25 @@ class DiscoveryService:
             except OSError:
                 pass
         sock.bind(("0.0.0.0", self._port))
-        try:
-            mreq = socket.inet_aton(DISCOVERY_MCAST_GROUP) + socket.inet_aton("0.0.0.0")
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-        except OSError as exc:
-            LOG.warning("Multicast join on %s skipped (%s); unicast UDP %d active", DISCOVERY_MCAST_GROUP, exc, self._port)
+        interfaces = {}
+        for target in self._targets:
+            try:
+                addr = ipaddress.IPv4Address(target.advertise_ip)
+            except ValueError:
+                continue
+            if not (addr.is_loopback or addr.is_unspecified):
+                interfaces[str(addr)] = None
+
+        interfaces["0.0.0.0"] = None
+        for interface in interfaces:
+            try:
+                mreq = socket.inet_aton(DISCOVERY_MCAST_GROUP) + socket.inet_aton(interface)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                break
+            except OSError as exc:
+                if interface == "0.0.0.0":
+                    LOG.warning("Multicast join on %s skipped (%s); unicast UDP %d active",
+                                DISCOVERY_MCAST_GROUP, exc, self._port)
         sock.setblocking(False)
         self._transport, _ = await loop.create_datagram_endpoint(
             lambda: DiscoveryProtocol(self._targets),
