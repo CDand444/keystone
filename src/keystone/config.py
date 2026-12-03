@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import secrets
 import shutil
@@ -327,6 +328,8 @@ class Config:
     state_dir: Path = Path("./state")
     ffmpeg_path: str = ""
     log_level: str = "INFO"
+    # Offline lock: never download models at runtime and only talk to LAN/loopback hosts.
+    offline: bool = False
     controller: ControllerConfig = field(default_factory=ControllerConfig)
     device: DeviceConfig = field(default_factory=DeviceConfig)
     aiport: AiPortConfig = field(default_factory=AiPortConfig)
@@ -700,6 +703,7 @@ def load_config(config_path: str | Path | None = None) -> Config:
     # Environment variable overrides (all keyed through brand.env_var)
     env_map: list[tuple[str, Any, str, Any]] = [
         ("STATE_DIR", cfg, "state_dir", Path),
+        ("OFFLINE", cfg, "offline", _as_bool),
         ("FFMPEG_PATH", cfg, "ffmpeg_path", str),
         ("LOG_LEVEL", cfg, "log_level", str),
         ("CONTROLLER_HOST", cfg.controller, "host", str),
@@ -882,4 +886,59 @@ def load_config(config_path: str | Path | None = None) -> Config:
         if raw_val is not None and raw_val != "":
             setattr(target, attr, cast(raw_val))
 
-    return cfg.resolve_defaults()
+    cfg.resolve_defaults()
+    if isinstance(cfg.offline, str):
+        cfg.offline = _as_bool(cfg.offline)
+    if cfg.offline:
+        enforce_offline(cfg)
+    return cfg
+
+
+def _is_local_host(host: str) -> bool:
+    """True iff every address ``host`` resolves to is loopback, private or link-local."""
+    host = (host or "").strip().strip("[]")
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    addrs = {ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos}
+    return bool(addrs) and all(a.is_loopback or a.is_private or a.is_link_local for a in addrs)
+
+
+def enforce_offline(cfg: Config) -> None:
+    """Offline lock: disable every runtime model download and refuse non-LAN endpoints.
+
+    Pre-fetch models with `keystone fetch-models` while the host still has internet.
+    """
+    from urllib.parse import urlsplit
+
+    for section, attr in (
+        (cfg.embeddings, "auto_download"),
+        (cfg.faces, "auto_download"),
+        (cfg.enhance, "auto_download"),
+        (cfg.stt, "auto_download"),
+        (cfg.lpr, "auto_download"),
+        (cfg.aiport, "detector_auto_download"),
+        (cfg.aiport, "audio_vad_auto_download"),
+        (cfg.aiport, "audio_alarms_auto_download"),
+        (cfg.aiport, "package_auto_download"),
+    ):
+        setattr(section, attr, False)
+
+    provider = (cfg.vision.provider or "").strip().lower()
+    if provider in {"openai", "anthropic"}:
+        raise ValueError(f"offline: vision.provider {provider!r} is a cloud API; use ollama or disabled")
+    checks = [("controller.host", cfg.controller.host)]
+    if provider != "disabled":
+        checks.append(("vision.base_url", urlsplit(cfg.vision.base_url).hostname or ""))
+    if cfg.stt.enabled and cfg.stt.backend == "openai":
+        checks.append(("stt.base_url", urlsplit(cfg.stt.base_url).hostname or ""))
+    if cfg.notifier.webhook_url:
+        checks.append(("notifier.webhook_url", urlsplit(cfg.notifier.webhook_url).hostname or ""))
+    if cfg.notifier.mqtt_host:
+        checks.append(("notifier.mqtt_host", cfg.notifier.mqtt_host))
+    for name, host in checks:
+        if not _is_local_host(host):
+            raise ValueError(f"offline: {name} ({host!r}) must resolve only to LAN or loopback addresses")

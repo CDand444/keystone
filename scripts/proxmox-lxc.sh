@@ -2,10 +2,12 @@
 # Create a Debian 13 LXC container on a Proxmox VE host and install Keystone in it.
 # Run it as root in the Proxmox host's shell:
 #
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/proxmox-lxc.sh)"
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/CDand444/keystone/main/scripts/proxmox-lxc.sh)"
 #
-# It asks for your UniFi Protect controller's IP and an optional vision server URL,
-# creates the container (2 cores, 4 GiB RAM, 16 GiB disk) and runs scripts/install.sh inside it.
+# It asks for your UniFi Protect controller's IP, creates the container (4 cores, 12 GiB RAM,
+# 64 GiB disk), passes the host's NVIDIA GPU through if it has one, and runs scripts/install.sh
+# inside it. That installs Keystone with a built-in Ollama, downloads every model, turns on
+# offline mode and firewalls the container to the LAN.
 # To update Keystone later, run install.sh again inside the container.
 #
 # Optional environment variables:
@@ -15,12 +17,14 @@
 #   KEYSTONE_VLAN     VLAN tag (default: none)
 #   KEYSTONE_IP       Static IPv4 address in CIDR form, e.g. 192.0.2.50/24 (default: DHCP)
 #   KEYSTONE_GATEWAY  Gateway for a static address
-#   KEYSTONE_CONTROLLER_IP and KEYSTONE_REF are passed to install.sh.
-#   KEYSTONE_VISION_BASE_URL  Ollama or OpenAI-compatible URL (empty disables event descriptions)
-#   KEYSTONE_OLLAMA_URL       Fallback for KEYSTONE_VISION_BASE_URL when unset
+#   KEYSTONE_CORES / KEYSTONE_MEMORY / KEYSTONE_DISK  (default: 4 / 12288 MiB / 64 GiB)
+#   KEYSTONE_GPU      nvidia (default when the host has /dev/nvidia0) or none
+#   KEYSTONE_CONTROLLER_IP, KEYSTONE_REF, KEYSTONE_VISION_MODEL, KEYSTONE_OLLAMA and
+#   KEYSTONE_FIREWALL are passed to install.sh.
 set -euo pipefail
 
-INSTALL_URL=https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh
+REF=${KEYSTONE_REF:-main}
+INSTALL_URL=https://raw.githubusercontent.com/CDand444/keystone/$REF/scripts/install.sh
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\nError: %s\n' "$*" >&2; exit 1; }
@@ -50,8 +54,22 @@ template_storage=$(first_storage vztmpl local)
 controller=${KEYSTONE_CONTROLLER_IP:-$(ask "UniFi Protect controller IPv4 address: ")}
 python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
   die "Enter a single IPv4 address for the Protect controller (got '$controller')."
-vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-$(ask "Ollama or OpenAI-compatible URL for event descriptions, e.g. http://192.0.2.20:11434 (Enter to disable descriptions for now): ")}}
-case "$vision_url" in "" | http://* | https://*) ;; *) die "The vision server URL must start with http:// or https://." ;; esac
+
+gpu=${KEYSTONE_GPU:-$([ -e /dev/nvidia0 ] && echo nvidia || echo none)}
+driver=""
+gpu_devs=()
+if [ "$gpu" = nvidia ]; then
+  driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1) ||
+    die "KEYSTONE_GPU=nvidia, but nvidia-smi doesn't work on this host. Install the NVIDIA driver on Proxmox first."
+  # Ollama needs the unified-memory device, which only appears once its module is loaded.
+  [ -e /dev/nvidia-uvm ] || nvidia-modprobe -u -c=0 2>/dev/null || modprobe nvidia-uvm 2>/dev/null || true
+  for dev in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset; do
+    [ -e "$dev" ] && gpu_devs+=("--dev$((${#gpu_devs[@]} / 2))" "$dev,mode=0666")
+  done
+  [ -e /dev/nvidia-uvm ] ||
+    die "/dev/nvidia-uvm is missing. Run 'nvidia-modprobe -u -c=0' on the host (and add it to boot), then retry."
+  say "Passing NVIDIA GPU through (driver $driver)"
+fi
 
 say "Downloading the Debian 13 template"
 pveam update >/dev/null
@@ -65,7 +83,8 @@ net="name=eth0,bridge=${KEYSTONE_BRIDGE:-vmbr0},ip=${KEYSTONE_IP:-dhcp}"
 net+="${KEYSTONE_GATEWAY:+,gw=$KEYSTONE_GATEWAY}${KEYSTONE_VLAN:+,tag=$KEYSTONE_VLAN}"
 pct create "$ctid" "$template_storage:vztmpl/$template" \
   --hostname keystone --unprivileged 1 --features nesting=1 --onboot 1 \
-  --cores 2 --memory 4096 --swap 512 --rootfs "$storage:16" --net0 "$net" \
+  --cores "${KEYSTONE_CORES:-4}" --memory "${KEYSTONE_MEMORY:-12288}" --swap 512 \
+  --rootfs "$storage:${KEYSTONE_DISK:-64}" --net0 "$net" "${gpu_devs[@]}" \
   --tags keystone --description "Keystone, a virtual AI Key and AI Port for UniFi Protect: https://github.com/seeARMS/keystone" >/dev/null
 pct start "$ctid"
 for _ in $(seq 30); do
@@ -80,6 +99,10 @@ installer=$(mktemp)
 curl -fsSL "$INSTALL_URL" -o "$installer"
 pct push "$ctid" "$installer" /root/keystone-install.sh --perms 0755
 rm -f "$installer"
-pct exec "$ctid" -- env KEYSTONE_CONTROLLER_IP="$controller" KEYSTONE_VISION_BASE_URL="$vision_url" \
-  ${KEYSTONE_REF:+KEYSTONE_REF="$KEYSTONE_REF"} bash /root/keystone-install.sh
+pct exec "$ctid" -- env KEYSTONE_CONTROLLER_IP="$controller" KEYSTONE_REF="$REF" \
+  KEYSTONE_NVIDIA_DRIVER="$driver" \
+  ${KEYSTONE_VISION_MODEL:+KEYSTONE_VISION_MODEL="$KEYSTONE_VISION_MODEL"} \
+  ${KEYSTONE_OLLAMA:+KEYSTONE_OLLAMA="$KEYSTONE_OLLAMA"} \
+  ${KEYSTONE_FIREWALL:+KEYSTONE_FIREWALL="$KEYSTONE_FIREWALL"} \
+  bash /root/keystone-install.sh
 echo "To update Keystone later, open the container (pct enter $ctid) and run the install.sh one-liner from the README."

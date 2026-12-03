@@ -2,6 +2,12 @@
 
 **A free, virtual AI Key and AI Port for UniFi Protect.**
 
+> **This fork (CDand444/keystone)** is set up for an offline Proxmox LXC: built-in Ollama on a passed-through NVIDIA GPU, all models fetched at install time (`keystone fetch-models`), `offline: true` (no runtime downloads, LAN-only endpoints) and an nftables firewall that blocks the internet. On the Proxmox host:
+>
+> ```bash
+> bash -c "$(curl -fsSL https://raw.githubusercontent.com/CDand444/keystone/main/scripts/proxmox-lxc.sh)"
+> ```
+
 **[Website](https://keystone.armstr.ng)** · [Dashboard demo](https://keystone.armstr.ng/demo/) · [Install](#quick-start) · [Turn on features](#after-adopting-in-protect) · [Hardware](#hardware--sizing) · [FAQ](https://keystone.armstr.ng/#faq)
 
 UniFi Protect's best AI features — plain-English search, detailed event descriptions, face and license plate recognition, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras). **Keystone** is free software that takes their place: run it on a computer you already own, and open models do the same jobs on your own network.

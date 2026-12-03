@@ -9,6 +9,7 @@ import logging
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -271,6 +272,86 @@ def _cmd_faces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_fetch_models(args: argparse.Namespace) -> int:
+    """Download and SHA-256-verify every model the configured features can use.
+
+    Runs regardless of `offline` and of each feature's enabled flag, so a host can fetch
+    everything once while it has internet and then run with no internet at all.
+    """
+    from dataclasses import replace
+
+    from .aiport_audio import ensure_silero_vad_model, ensure_yamnet_model
+    from .aiport_detector import YOLOX_SHA256, YOLOX_URLS, _download_verified
+    from .aiport_package import ensure_package_model
+    from .embedder import ClipOnnxEmbedder
+    from .enhancer import GFPGAN_V14, PLATE_SR_X4, ensure_enhance_model
+    from .face import DETECTOR_MODELS, RECOGNIZER_MODELS, ensure_face_model
+    from .lpr import (
+        PLATE_DETECTORS,
+        PLATE_OCR_MODELS,
+        ensure_lpr_model,
+        normalize_detector,
+        normalize_ocr_model,
+    )
+    from .stt import WhisperOnnxTranscriber
+
+    cfg = load_config(args.config)
+    _setup_logging(cfg.log_level)
+    ap = cfg.aiport
+
+    def yolox() -> None:
+        path = Path(ap.detector_model_dir) / f"{ap.detector_variant}.onnx"
+        if not path.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _download_verified(YOLOX_URLS[ap.detector_variant][0], path, YOLOX_SHA256[ap.detector_variant])
+
+    face_dir = Path(cfg.faces.model_dir)
+    lpr_dir = Path(cfg.lpr.model_dir)
+    enhance_dir = Path(cfg.enhance.model_dir)
+    steps: list[tuple[str, Any]] = [
+        ("AI Port detector (YOLOX)", yolox),
+        ("Speech detection (Silero VAD)",
+         lambda: ensure_silero_vad_model(Path(ap.audio_vad_model_dir), auto_download=True)),
+        ("Audio alarms (YAMNet)",
+         lambda: ensure_yamnet_model(Path(ap.audio_alarms_model_dir), auto_download=True)),
+        ("Package detection (D-FINE)",
+         lambda: ensure_package_model(Path(ap.package_model_dir), quantization=ap.package_quantization,
+                                      auto_download=True)),
+        ("Face detector",
+         lambda: ensure_face_model(DETECTOR_MODELS[cfg.faces.detector], face_dir, auto_download=True)),
+        ("Face recognizer",
+         lambda: ensure_face_model(RECOGNIZER_MODELS[cfg.faces.recognizer], face_dir, auto_download=True)),
+        ("Plate detector",
+         lambda: ensure_lpr_model(PLATE_DETECTORS[normalize_detector(cfg.lpr.detector)], lpr_dir,
+                                  auto_download=True)),
+        ("Plate OCR",
+         lambda: ensure_lpr_model(PLATE_OCR_MODELS[normalize_ocr_model(cfg.lpr.ocr_model)], lpr_dir,
+                                  auto_download=True)),
+        ("Enhance Face (GFPGAN)",
+         lambda: ensure_enhance_model(GFPGAN_V14, enhance_dir, auto_download=True)),
+        ("Plate enhancement",
+         lambda: ensure_enhance_model(PLATE_SR_X4, enhance_dir / PLATE_SR_X4.name, auto_download=True)),
+    ]
+    if cfg.embeddings.backend == "clip":
+        steps.insert(0, ("Find Anything (CLIP)", lambda: ClipOnnxEmbedder(
+            replace(cfg.embeddings, auto_download=True), acceleration=cfg.acceleration
+        )._ensure_files_sync()))
+    if cfg.stt.backend == "onnx":
+        steps.append(("Speech-to-Text (Whisper)", lambda: WhisperOnnxTranscriber(
+            replace(cfg.stt, auto_download=True), acceleration=cfg.acceleration
+        )._ensure_files_sync()))
+
+    failed = 0
+    for label, step in steps:
+        try:
+            step()
+            print(f"ok      {label}")
+        except Exception as exc:  # report every model, then fail at the end
+            failed += 1
+            print(f"FAILED  {label}: {exc}")
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=APP_SLUG,
@@ -313,7 +394,14 @@ def main(argv: list[str] | None = None) -> int:
     fp.add_argument("--fps", type=float, default=2.0, help="Video sampling rate")
     fp.add_argument("--max-frames", type=int, default=60, help="Max frames per video")
 
+    p_fetch = sub.add_parser(
+        "fetch-models", help="Download and verify every model now, for offline use later"
+    )
+    p_fetch.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+
     args = parser.parse_args(argv)
+    if args.subcommand == "fetch-models":
+        return _cmd_fetch_models(args)
     if args.subcommand == "init":
         return _cmd_init(args)
     if args.subcommand == "trust":

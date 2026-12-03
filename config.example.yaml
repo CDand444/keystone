@@ -3,6 +3,8 @@
 
 state_dir: /state
 log_level: INFO
+# offline: true                    # No runtime model downloads; vision/STT/webhook/MQTT must be LAN or
+                                  # loopback. Fetch models first: keystone fetch-models -c config.yaml
 
 controller:
   host: 192.168.1.1
