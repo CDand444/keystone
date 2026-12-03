@@ -99,6 +99,11 @@ edits = [
 ]
 if vision_url:
     edits.append(("vision", "model", yaml.safe_dump(vision_model, default_style='"').strip()))
+    # A cold model load can outlast the 75 s default on the first event after a restart.
+    edits.append(("vision", "timeout_seconds", "150"))
+if vision_url == "http://127.0.0.1:11434":
+    # The built-in Ollama serves only Keystone: keep its model resident on the GPU.
+    edits.append(("vision", "keep_alive", "8760h"))
 for section, field, value in edits:
     contents, count = re.subn(
         rf"(?m)^({section}:\n(?:  .*\n)*?  {field}:) .+$",

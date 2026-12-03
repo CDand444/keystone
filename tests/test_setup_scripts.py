@@ -201,6 +201,9 @@ def test_install_config_generation(tmp_path, vision_env, provider, base_url):
     assert config.aiport.enabled and config.faces.enabled and config.lpr.enabled and config.stt.enabled
     if provider == "ollama":
         assert config.vision.model == "qwen3.5:9b"
+        assert config.vision.timeout_seconds == 150
+    if base_url == "http://127.0.0.1:11434":
+        assert config.vision.keep_alive == "8760h"
 
 
 def test_install_status_readback_ignores_shell_vision_env(tmp_path):
