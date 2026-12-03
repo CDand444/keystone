@@ -14,6 +14,7 @@ import math
 import re
 import secrets
 import ssl
+import sys
 import time
 import uuid
 import zlib
@@ -67,7 +68,7 @@ from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
 from .history import HistoryStore
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
-from .ort_runtime import probe_vaapi_device
+from .ort_runtime import probe_vaapi_device, probe_videotoolbox
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -113,8 +114,8 @@ class PairedCameraState:
     lpr_last_mono: float = 0.0
     plates_recognized: int = 0
     plate_votes: dict[int, PlateVoteTracker] = field(default_factory=dict)
-    vaapi_disabled: bool = False
-    vaapi_active: bool = False
+    hwaccel_disabled: bool = False
+    hwaccel_backend: str | None = None
     package_state: PackageCameraState | None = None
     packages_detected: int = 0
 
@@ -176,6 +177,7 @@ _NETWORK_FAILURE = re.compile(
 )
 _HARDWARE_FAILURE = re.compile(
     r"va-?api|hwaccel|hwdownload|renderd|\bihd|libva|device creation failed|"
+    r"videotoolbox|vtdecoder|cvpixelbuffer|scale_vt|hardware accelerator failed|"
     r"no such filter|impossible to convert between the formats",
     re.IGNORECASE,
 )
@@ -211,8 +213,9 @@ def build_analyzer_ffmpeg_args(
     detect_fps: float,
     analyze_max_width: int,
     vaapi_device: str | None = None,
+    hwaccel_backend: str | None = None,
 ) -> list[str]:
-    """Build the AI Port analyzer ffmpeg command (with optional VA-API hardware decode & scale)."""
+    """Build the AI Port analyzer ffmpeg command (with optional hardware decode)."""
     args = [
         ffmpeg_path,
         "-nostdin",
@@ -222,7 +225,9 @@ def build_analyzer_ffmpeg_args(
         "-rtsp_transport",
         "tcp",
     ]
-    if vaapi_device:
+    if hwaccel_backend == "videotoolbox":
+        args.extend(["-hwaccel", "videotoolbox"])
+    elif vaapi_device:
         args.extend(
             [
                 "-hwaccel",
@@ -471,7 +476,8 @@ class AiPortService:
                     "facesDetected": cam.faces_detected,
                     "licensePlateEnabled": "licensePlate" in cam.enabled_types,
                     "platesRecognized": cam.plates_recognized,
-                    "vaapiActive": cam.vaapi_active,
+                    "vaapiActive": cam.hwaccel_backend == "vaapi",
+                    "hwaccelBackend": cam.hwaccel_backend,
                     "packageEnabled": self.package_advertised and ("package" in cam.enabled_types),
                     "packagesDetected": cam.packages_detected,
                 }
@@ -1228,7 +1234,7 @@ class AiPortService:
             self._cameras[dev_id] = cam
         elif cam.stream_url != stream_url:
             cam.stream_url = stream_url
-            cam.vaapi_disabled = False
+            cam.hwaccel_disabled = False
             url_changed = True
 
         cam.width = int(payload.get("width") or cam.width or 1920)
@@ -2107,15 +2113,19 @@ class AiPortService:
             plate.confidence,
         )
 
-    def _should_use_vaapi(self, cam: PairedCameraState) -> bool:
-        if cam.vaapi_disabled:
-            return False
-        mode = (self.config.acceleration.ffmpeg_hwaccel or "none").strip().lower()
-        if mode == "vaapi":
-            return True
-        if mode == "auto":
-            return probe_vaapi_device(self.config.acceleration.ffmpeg_device)
-        return False
+    async def _analyzer_hwaccel(self, cam: PairedCameraState) -> str | None:
+        if cam.hwaccel_disabled:
+            return None
+        accel = self.config.acceleration
+        if accel.ffmpeg_hwaccel == "vaapi":
+            return "vaapi"
+        if accel.ffmpeg_hwaccel in {"auto", "videotoolbox"} and sys.platform == "darwin":
+            if await asyncio.to_thread(probe_videotoolbox, self.config.ffmpeg_path):
+                return "videotoolbox"
+        elif accel.ffmpeg_hwaccel == "auto" and sys.platform == "linux":
+            if probe_vaapi_device(accel.ffmpeg_device):
+                return "vaapi"
+        return None
 
     def _package_enabled_for(self, cam: PairedCameraState) -> bool:
         return bool(
@@ -2250,8 +2260,7 @@ class AiPortService:
 
         while self._cameras.get(cam.device_id) is cam:
             proc: asyncio.subprocess.Process | None = None
-            use_vaapi = self._should_use_vaapi(cam)
-            cam.vaapi_active = use_vaapi
+            hwaccel = await self._analyzer_hwaccel(cam)
             frames_this_run = 0
             stderr_task = None
             failure = ""
@@ -2263,7 +2272,8 @@ class AiPortService:
                     stream_url=cam.stream_url,
                     detect_fps=self.config.aiport.detect_fps,
                     analyze_max_width=self.config.aiport.analyze_max_width,
-                    vaapi_device=self.config.acceleration.ffmpeg_device if use_vaapi else None,
+                    vaapi_device=self.config.acceleration.ffmpeg_device if hwaccel == "vaapi" else None,
+                    hwaccel_backend=hwaccel,
                 )
                 proc = await asyncio.create_subprocess_exec(
                     *args,
@@ -2296,6 +2306,8 @@ class AiPortService:
                         frame = bytes(buf[soi : eoi + 2])
                         del buf[: eoi + 2]
 
+                        if frames_this_run == 0:
+                            cam.hwaccel_backend = hwaccel
                         frames_this_run += 1
                         backoff = 1.0
                         cam.latest_frame = frame
@@ -2384,6 +2396,7 @@ class AiPortService:
                     "AI Port analyzer for %s interrupted (%s)", cam.device_id, redact_credentials(failure)
                 )
             finally:
+                cam.hwaccel_backend = None
                 await terminate_process(proc)
                 if stderr_task is not None:
                     tail = await stderr_task
@@ -2394,17 +2407,20 @@ class AiPortService:
             # A stream URL (including a camera name or credentials) is not diagnostic text.
             diagnostic = re.sub(r"\w+://\S+", "", failure).strip()
             ffmpeg_failed = proc is None or rc not in (None, 0)
-            local_error = ffmpeg_failed and diagnostic and not (
-                network_timeout or _NETWORK_FAILURE.search(diagnostic)
-            )
-            if use_vaapi and local_error:
+            network_error = _NETWORK_FAILURE.search(diagnostic)
+            local_error = ffmpeg_failed and diagnostic and not network_timeout
+            hardware_failure = hwaccel and _HARDWARE_FAILURE.search(diagnostic)
+            # VideoToolbox may log errors without exiting, leaving stdout stalled.
+            stalled_hardware = hwaccel == "videotoolbox" and network_timeout and hardware_failure
+            if hwaccel and not network_error and (local_error or stalled_hardware):
                 zero_frame_failures = zero_frame_failures + 1 if frames_this_run == 0 else 0
-                if _HARDWARE_FAILURE.search(diagnostic) or zero_frame_failures >= 3:
-                    cam.vaapi_disabled = True
-                    cam.vaapi_active = False
+                if hardware_failure or zero_frame_failures >= 3:
+                    cam.hwaccel_disabled = True
                     LOG.warning(
-                        "AI Port analyzer disabling VA-API for %s after ffmpeg failure (rc=%s)",
-                        cam.device_id, rc,
+                        "AI Port analyzer disabling %s for %s after ffmpeg failure (rc=%s)",
+                        "VA-API" if hwaccel == "vaapi" else "VideoToolbox",
+                        cam.device_id,
+                        rc,
                     )
                     continue
             else:

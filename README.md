@@ -227,7 +227,7 @@ The `gfpgan` backend runs GFPGAN v1.4 (Apache-2.0) on onnxruntime. It takes abou
 
 ### Do I need a GPU? What about a Google Coral?
 
-- **Keystone itself** runs CLIP Find Anything, YOLOX detections, face and plate recognition, smart audio, and Whisper on CPU. An Intel iGPU or NPU can accelerate supported models through [OpenVINO](#hardware-acceleration-intel-openvino--va-api).
+- **Keystone itself** can run CLIP Find Anything, YOLOX detections, face and plate recognition, smart audio, and Whisper on CPU. Supported models can use [Intel OpenVINO](#hardware-acceleration-intel-openvino--va-api) or [Apple CoreML](#hardware-acceleration-apple-silicon).
 - **Vision model (event descriptions).** A discrete GPU makes the biggest difference here. Budget 8–12 GB of VRAM for quantized `qwen3.5:9b` (e.g. RTX 3060 12 GB, RTX 4060, or Intel Arc B580 with a compatible backend). A 6–8 GB card is a good fit for `qwen3.5:4b`. An Apple Silicon Mac with enough unified memory can also serve the model over your LAN. With `qwen3.5:9b` and three 960 px frames, warm captions took ~2–5 s on a discrete GPU and ~24 s on the tested iGPU/NPU host.
 - **Google Coral** is unsupported. Keystone runs CLIP ViT-L/14, YOLOX, Whisper, SCRFD/ArcFace, and D-FINE through ONNX Runtime. The Edge TPU requires compiled TensorFlow Lite models and has about 8 MB of on-chip SRAM, shared by the executable and cached model parameters. Motion-gated `yolox_m` handled seven 1080p cameras at ~6% steady-state CPU on an Intel Core Ultra 5 (`1.0 fps`, `detector_threads: 2`).
 
@@ -242,7 +242,7 @@ The `gfpgan` backend runs GFPGAN v1.4 (Apache-2.0) on onnxruntime. It takes abou
 
 ### Hardware acceleration (Intel OpenVINO & VA-API)
 
-Keystone defaults to CPU-only `onnxruntime` and software FFmpeg decode so it works everywhere without extra drivers. On hosts with an Intel iGPU/NPU (Core Ultra, Arc, N100, etc.), you can accelerate ONNX models (CLIP, YOLOX, face recognition, LPR, GFPGAN, Whisper encoder) via OpenVINO and AI Port RTSP decode via VA-API:
+On Linux, the standard `onnxruntime` wheel runs inference on CPU and Keystone defaults to software FFmpeg decode. On hosts with an Intel iGPU/NPU (Core Ultra, Arc, N100, etc.), you can accelerate ONNX models (CLIP, YOLOX, face recognition, LPR, GFPGAN, Whisper encoder) via OpenVINO and AI Port RTSP decode via VA-API:
 
 ```bash
 pip install -e ".[openvino]"
@@ -260,6 +260,52 @@ acceleration:
 Compiled OpenVINO blobs are cached in `<state_dir>/ov_cache` across restarts (`acceleration.openvino_cache_dir`). If OpenVINO fails to initialize any model or VA-API fails to decode a camera stream, Keystone logs a warning and falls back to CPU/software decode automatically. Active providers are reported under `acceleration` in `/api/status`.
 
 **GPU resets.** On newer Intel GPUs using the Linux `xe` driver (e.g. Xe2/Xe3), OpenVINO's GPU plugin can hit a CCS page fault / `Engine memory CAT error` when Intel compute-runtime (NEO) packs pooled OpenCL USM buffers flush against an unmapped 16 MiB pool boundary. Keystone enables OpenVINO's `GPU_ENABLE_LARGE_ALLOCATIONS=YES` property by default on GPU sessions (`acceleration.openvino_gpu_large_allocations: true`), which sets `CL_MEM_ALLOW_UNRESTRICTED_SIZE_INTEL` on USM buffers so NEO bypasses its device USM pool and avoids the fault (with `onnxruntime-openvino 1.24` / OpenVINO 2025.4, set `openvino_device: GPU` directly so OpenVINO's `AUTO` plugin does not strip that property). If a GPU reset still happens, the process whose job faulted loses its OpenCL context: every OpenVINO GPU model in that process fails from then on (`CL_OUT_OF_RESOURCES`), and only a new process recovers. Keystone watches for this. After 3 device-lost errors within 2 minutes it logs why and exits with code 75, so systemd (`Restart=on-failure`) or Docker (`restart: unless-stopped`) restarts it with a fresh context. If that happens 3 times within 30 minutes, it starts on the CPU instead, so a repeatable trigger can't cause a restart loop, and the dashboard's acceleration badge says the GPU is suspended. Stopping or restarting Keystone yourself (`systemctl restart keystone`, `docker compose restart`) clears that history, so the next start tries the GPU again. Tune or disable this with `acceleration.restart_on_gpu_loss`, `gpu_loss_max_restarts` and `gpu_loss_window_minutes`. Without a supervisor, set `restart_on_gpu_loss: false`. Keystone then stays up with its GPU models reported as failing.
+
+### Hardware acceleration (Apple Silicon)
+
+Run Keystone and FFmpeg natively on macOS. The macOS arm64 `onnxruntime` wheel includes the CoreML execution provider. With a VideoToolbox-enabled FFmpeg build, enable Media Engine decode for the AI Port analyzer:
+
+```yaml
+acceleration:
+  provider: auto
+  coreml_compute_units: CPUAndNeuralEngine
+  coreml_model_format: MLProgram
+  ffmpeg_hwaccel: auto
+```
+
+With these settings, `auto` selects CoreML for SCRFD at 640 px and ArcFace `w600k_r50`. In local Apple Silicon tests with an already compiled cache, SCRFD 2.5G went from about 36 ms to 11 ms per image and ArcFace R50 from 28 ms to 16 ms, with about 180 MiB more resident memory for ArcFace. CoreML can schedule those models on CPU and the Neural Engine, leaving the GPU available for captions. Set `coreml_compute_units: ALL` to also allow CoreML on the tested AI Port YOLOX variants, plate detectors and GFPGAN v1.4. These models benefited most when CoreML could use the GPU, so evaluate `ALL` alongside your VLM workload. CLIP, plate OCR, Whisper, D-FINE and audio models use CPU on macOS.
+
+`provider: coreml` explicitly requests CoreML for eligible models, and `provider: cpu` opts out of ONNX acceleration. Keystone retries a CoreML initialization or inference failure on CPU, including non-finite inference results. The `MLProgram` format is the benchmarked default. CoreML keeps compiled `.mlmodelc` artifacts in `<state_dir>/coreml_cache` across restarts. The related environment variables are `KEYSTONE_ACCEL_PROVIDER`, `KEYSTONE_ACCEL_COREML_COMPUTE_UNITS`, `KEYSTONE_ACCEL_COREML_MODEL_FORMAT` and `KEYSTONE_ACCEL_COREML_CACHE_DIR`.
+
+On macOS, `ffmpeg_hwaccel: auto` checks for VideoToolbox in the configured FFmpeg. On Linux it probes the VA-API device. VideoToolbox decodes the camera stream and FFmpeg samples and scales the frames before JPEG encoding. A camera with a decoder failure falls back to software decode. The dashboard shows each camera's decode backend and the active ONNX provider for loaded models. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
+
+#### Mac mini sizing for local captions
+
+Unified memory is shared by macOS, the VLM and the ONNX models. Use these as starting points for a Mac running both Keystone and its vision server.
+
+| Unified memory | Caption model | Keystone settings |
+| --- | --- | --- |
+| 16 GB | Start with `qwen3.5:4b-q4_K_M` on Ollama's Metal backend or a 4B 4-bit MLX model. | Start with `vision.num_ctx: 4096` and keep CLIP text loading lazy. Use `embeddings.quantization: int8` if memory pressure warrants it, then check Find Anything on your own queries. |
+| 24–32 GB or more | Start with `qwen3.5:9b` or its 4-bit MLX equivalent. Larger models need headroom for context, frames and concurrent jobs. | Keep CLIP at `fp32`. Budget additional memory for face recognition, plates and Whisper when enabling them together. |
+
+For [Ollama](https://ollama.com/library/qwen3.5), start `ollama serve`, pull the desired tag, and set `vision.provider: ollama`, `vision.base_url: http://127.0.0.1:11434`, and `vision.model` to that tag. Both the MLX-backed `qwen3.5:4b` and Metal-backed `qwen3.5:4b-q4_K_M` returned structured captions with Keystone. `vision.keep_alive: 10m` keeps a model resident between events. Use a shorter interval if you need to reclaim shared memory.
+
+For [MLX-VLM](https://github.com/Blaizzy/mlx-vlm), install `mlx-vlm` in a separate Python environment and run:
+
+```sh
+mlx_vlm.server --host 127.0.0.1 --port 8000 --model mlx-community/Qwen3.5-4B-MLX-4bit
+```
+
+```yaml
+vision:
+  provider: openai-compatible
+  base_url: http://127.0.0.1:8000/v1
+  model: mlx-community/Qwen3.5-4B-MLX-4bit
+  extra_body:
+    enable_thinking: false
+```
+
+Keystone sends JPEG images inline and requests a JSON object. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
 
 ### Resource tuning (2–4 GiB hosts: Raspberry Pi, N100 mini-PCs, small LXCs/VMs)
 
