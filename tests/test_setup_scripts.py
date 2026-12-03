@@ -43,6 +43,8 @@ def setup_env(monkeypatch):
         "KEYSTONE_VISION_BASE_URL",
         "KEYSTONE_VISION_PROVIDER",
         "KEYSTONE_OLLAMA_URL",
+        "KEYSTONE_OLLAMA",
+        "KEYSTONE_OFFLINE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -153,7 +155,13 @@ def _make_fake_venv(tmp_path: Path) -> Path:
     return fake_venv
 
 
-@pytest.mark.parametrize(("vision_env", "provider", "base_url"), VISION_ENV_CASES)
+@pytest.mark.parametrize(
+    ("vision_env", "provider", "base_url"),
+    [
+        *VISION_ENV_CASES,
+        pytest.param({"KEYSTONE_OLLAMA": "1"}, "ollama", "http://127.0.0.1:11434", id="built-in-ollama"),
+    ],
+)
 def test_install_config_generation(tmp_path, vision_env, provider, base_url):
     # Exercise the real writer against the repo template without running the system installer.
     installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
@@ -172,7 +180,9 @@ def test_install_config_generation(tmp_path, vision_env, provider, base_url):
         ["bash", "-euo", "pipefail", "-c", harness],
         env={
             **os.environ,
+            "KEYSTONE_OLLAMA": "0",
             **vision_env,
+            "VISION_MODEL": "qwen3.5:9b",
             "VENV": str(fake_venv),
             "SRC_DIR": str(REPO),
             "CONFIG": str(config_path),
@@ -185,6 +195,12 @@ def test_install_config_generation(tmp_path, vision_env, provider, base_url):
     assert config.controller.host == CONTROLLER
     assert config.vision.provider == provider
     assert config.vision.base_url == base_url
+    # This fork's installer always writes an offline config with every feature enabled.
+    assert config.offline is True
+    assert config.embeddings.auto_download is False
+    assert config.aiport.enabled and config.faces.enabled and config.lpr.enabled and config.stt.enabled
+    if provider == "ollama":
+        assert config.vision.model == "qwen3.5:9b"
 
 
 def test_install_status_readback_ignores_shell_vision_env(tmp_path):
