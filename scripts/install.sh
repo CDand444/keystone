@@ -793,6 +793,8 @@ fi
 pg() { (cd / && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -qtA "$@"); }
 
 [ "$(id -u)" -eq 0 ] || die "Run this as root."
+# systemd-run and some cloud-init shells start without HOME, which the ollama CLI requires.
+export HOME=${HOME:-/root}
 # shellcheck source=/dev/null
 . /etc/os-release
 case "${ID:-}:${VERSION_ID:-}" in
