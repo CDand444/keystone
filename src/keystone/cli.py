@@ -306,6 +306,37 @@ def _cmd_faces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_plates(args: argparse.Namespace) -> int:
+    """Print plates seen on several days, leaving out the known `vehicles:` unless --all."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime
+
+    from .repeat_visitors import frequent_plates
+
+    cfg = load_config(args.config)
+    db = cfg.state_dir / "activity.sqlite3"
+    if not db.is_file():
+        print(f"plates: no activity history at {db}", file=sys.stderr)
+        return 1
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        plates = frequent_plates(
+            conn, cfg.vehicles, days=args.days, min_days=args.min_days, include_known=args.all
+        )
+    if args.json:
+        print(json.dumps(plates, indent=2))
+        return 0
+    if not plates:
+        print(f"No {'' if args.all else 'unknown '}plate seen on {args.min_days}+ days in the last {args.days} days.")
+        return 0
+    print(f"{'PLATE':<12} {'DAYS':>4} {'SEEN':>5}  {'LAST SEEN':<16}  CAMERAS")
+    for p in plates:
+        last = datetime.fromtimestamp(p["lastSeenMs"] / 1000).strftime("%Y-%m-%d %H:%M")
+        name = f"{p['plate']} ({p['label']})" if p["known"] else p["plate"]
+        print(f"{name:<12} {p['days']:>4} {p['sightings']:>5}  {last:<16}  {', '.join(p['cameras'])}")
+    return 0
+
+
 def _cmd_fetch_models(args: argparse.Namespace) -> int:
     """Download and SHA-256-verify every model the configured features can use.
 
@@ -776,6 +807,13 @@ def main(argv: list[str] | None = None) -> int:
     fp.add_argument("--max-frames", type=int, default=60, help="Max frames per video")
 
     macos_cli.add_commands(sub)
+    p_plates = sub.add_parser("plates", help="List unknown plates that keep coming back")
+    p_plates.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+    p_plates.add_argument("--days", type=int, default=7, choices=range(1, 31), metavar="1-30",
+                          help="How far back to look (default: 7)")
+    p_plates.add_argument("--min-days", type=int, default=2, help="Seen on at least this many days (default: 2)")
+    p_plates.add_argument("--all", action="store_true", help="Include known vehicles from `vehicles:`")
+    p_plates.add_argument("--json", action="store_true", help="Print JSON")
     p_doctor = sub.add_parser("doctor", help="Check Keystone dependencies and network readiness")
     p_doctor.add_argument("-c", "--config", default=None, help="Path to YAML config file")
 
@@ -817,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.subcommand == "fetch-models":
         return _cmd_fetch_models(args)
+    if args.subcommand == "plates":
+        return _cmd_plates(args)
     if args.subcommand == "macos":
         return macos_cli.command(args)
     if args.subcommand == "doctor":

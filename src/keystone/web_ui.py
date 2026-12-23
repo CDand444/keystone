@@ -17,7 +17,7 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
 from functools import lru_cache
 from html.parser import HTMLParser
@@ -42,6 +42,7 @@ from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
+from .repeat_visitors import frequent_plates
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
 _MAX_RENDER_THUMB_CHARS = 20_000
@@ -324,6 +325,7 @@ def create_status_app(
     external_origins: Iterable[str] = (),
     vision_slot: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ffmpeg: str = "ffmpeg",
+    known_vehicles: Mapping[str, str] | None = None,
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
 
@@ -458,6 +460,26 @@ def create_status_app(
     async def healthz(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
+    async def api_frequent_plates(request: web.Request) -> web.Response:
+        assert history is not None
+        try:
+            days = int(request.query.get("days", "7"))
+            min_days = int(request.query.get("min_days", "2"))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="days and min_days must be integers") from exc
+        if not (1 <= days <= 30 and 1 <= min_days <= days):
+            raise web.HTTPBadRequest(text="days must be 1-30 and min_days 1-days")
+        include_known = request.query.get("known", "") in {"1", "true", "yes"}
+
+        def query() -> list[dict[str, Any]]:
+            with history.read_connection() as conn:
+                return frequent_plates(
+                    conn, known_vehicles or {}, days=days, min_days=min_days, include_known=include_known
+                )
+
+        plates = await asyncio.to_thread(query)
+        return web.json_response({"days": days, "minDays": min_days, "plates": plates}, headers={"Cache-Control": "no-store"})
+
     async def metrics(_request: web.Request) -> web.Response:
         return web.Response(
             text=render_metrics(status_provider()),
@@ -475,6 +497,7 @@ def create_status_app(
     app.router.add_get("/api/activity", api_activity)
     if history is not None:
         app.router.add_get("/api/history", api_history)
+        app.router.add_get("/api/plates/frequent", api_frequent_plates)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/metrics", metrics)
     return app

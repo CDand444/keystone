@@ -591,6 +591,7 @@ class KeystoneRuntime:
                     self.vision, detectors={"yolox": live_detector}, max_concurrent_analyses=2,
                 ),
                 ffmpeg=self.config.ffmpeg_path,
+                known_vehicles=self.config.vehicles,
                 animal_shadow=self.worker.animal_reid if self.worker else None,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
