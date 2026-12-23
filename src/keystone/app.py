@@ -23,6 +23,7 @@ from .enhancer import FaceEnhancer
 from .event_clips import EventClips
 from .face import FaceRecognizer
 from .frame_cache import EventFrameCache
+from .ha_mqtt import HomeAssistantBridge
 from .history import HistoryStore
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
@@ -94,6 +95,7 @@ class KeystoneRuntime:
             else (create_embedder(self.config.embeddings, acceleration=accel) if ai_key else None)
         )
         self.notifier = EventNotifier(self.config.notifier)
+        self.ha_bridge = HomeAssistantBridge(self.config.notifier, self.get_status)
         self.faces: FaceRecognizer | None = (
             FaceRecognizer(self.config.faces, acceleration=accel)
             if self.config.faces.enabled
@@ -355,6 +357,7 @@ class KeystoneRuntime:
 
     async def start(self) -> None:
         self._stopping = False
+        self.ha_bridge.start()
         if self.config.controller.trusted_peers:
             LOG.warning(
                 "controller.trusted_peers allows these additional Protect adoption sources: %s. "
@@ -762,6 +765,7 @@ class KeystoneRuntime:
             await self.embedder.close()
         if self.stt is not None:
             await self.stt.close()
+        await self.ha_bridge.stop()
         await self.notifier.close()
         self.history.close()
         if not aiport_cleanup_ok:

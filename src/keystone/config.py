@@ -519,6 +519,10 @@ class NotifierConfig:
     mqtt_username: str = ""
     mqtt_password: str = ""
     mqtt_topic_prefix: str = "keystone"
+    # Home Assistant: availability, a health snapshot and MQTT discovery (see ha_mqtt.py).
+    mqtt_ha_discovery: bool = True
+    mqtt_ha_discovery_prefix: str = "homeassistant"
+    mqtt_health_interval_seconds: float = 30.0
 
 
 @dataclass
@@ -1787,6 +1791,9 @@ def load_config(
         ("MQTT_USERNAME", cfg.notifier, "mqtt_username", str),
         ("MQTT_PASSWORD", cfg.notifier, "mqtt_password", str),
         ("MQTT_TOPIC_PREFIX", cfg.notifier, "mqtt_topic_prefix", str),
+        ("MQTT_HA_DISCOVERY", cfg.notifier, "mqtt_ha_discovery", _as_bool),
+        ("MQTT_HA_DISCOVERY_PREFIX", cfg.notifier, "mqtt_ha_discovery_prefix", str),
+        ("MQTT_HEALTH_INTERVAL_SECONDS", cfg.notifier, "mqtt_health_interval_seconds", float),
         ("WEB_ENABLED", cfg.web, "enabled", _as_bool),
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
