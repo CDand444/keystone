@@ -7,6 +7,10 @@
 > ```bash
 > bash -c "$(curl -fsSL https://raw.githubusercontent.com/CDand444/keystone/main/scripts/proxmox-lxc.sh)"
 > ```
+>
+> Fork extras:
+> - **Home Assistant over MQTT.** Set `notifier.mqtt_host` to your broker (e.g. the Mosquitto add-on) and Keystone appears in Home Assistant by itself: online/offline, a connectivity sensor per Protect link (AI Key, Find Anything, AI Port), vision and queue sensors, and a "last event" sensor per camera. Turn discovery off with `notifier.mqtt_ha_discovery: false`.
+> - **Repeat visitors.** `keystone plates` lists plates that aren't in your `vehicles:` but showed up on several days (`--days 14`, `--min-days 3`, `--all`, `--json`); the dashboard server serves the same at `/api/plates/frequent`.
 
 **[Website](https://keystone.armstr.ng)** · **[Docs](https://keystone.armstr.ng/docs/)** · [Dashboard demo](https://keystone.armstr.ng/demo/) · [Install](#install) · [Which camera gets what](https://keystone.armstr.ng/docs/cameras/#ai-key-or-ai-port) · [Turn on features](https://keystone.armstr.ng/docs/after-adoption/) · [Hardware](https://keystone.armstr.ng/docs/hardware/sizing/) · [FAQ](https://keystone.armstr.ng/#faq) · By [Colin Armstrong](https://armstr.ng)
 
