@@ -834,7 +834,8 @@ if [ -n "${KEYSTONE_NVIDIA_DRIVER:-}" ]; then
 fi
 
 if [ "${KEYSTONE_OLLAMA:-1}" = 1 ]; then
-  if [ "$(/usr/local/bin/ollama --version 2>/dev/null | awk '{print "v" $NF}')" != "$OLLAMA_VERSION" ]; then
+  # With the server down it prints a warning line first, so take the last version number.
+  if [ "v$(/usr/local/bin/ollama --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -n1)" != "$OLLAMA_VERSION" ]; then
     say "Installing Ollama $OLLAMA_VERSION"
     tarball=$(mktemp)
     curl -fsSL -o "$tarball" \
