@@ -2,6 +2,7 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+from keystone_perception import MultimodalEmbedder
 
 from keystone.ram_tags import RamTagVocabulary
 from keystone.wildlife import (
@@ -33,7 +34,7 @@ def vector(i):
     ],
 )
 async def test_classification_and_prompt_cache(name, tag, predator):
-    embed = AsyncMock()
+    embed = AsyncMock(spec=MultimodalEmbedder)
     embed.embed_text.side_effect = [vector(i) for i in range(len(SPECIES) + 3)]
     classifier = WildlifeClassifier(embed, RamTagVocabulary())
     crop = vector(SPECIES.index(name))
@@ -52,7 +53,7 @@ async def test_classification_and_prompt_cache(name, tag, predator):
 
 
 async def test_classifier_abstains_on_narrow_species_margin():
-    embed = AsyncMock()
+    embed = AsyncMock(spec=MultimodalEmbedder)
     embed.embed_text.side_effect = [vector(i) for i in range(len(SPECIES) + 3)]
     classifier = WildlifeClassifier(embed, RamTagVocabulary())
     bobcat_idx = SPECIES.index("bobcat")
@@ -89,6 +90,27 @@ def test_consolidate_wildlife_crops_votes_per_tracker():
     assert list(species) == ["deer"]
     assert species["deer"] == deer_1
     assert all(m.species == "deer" for m in crops.values())
+
+
+@pytest.mark.parametrize("vlm_animals", [["deer"], []])
+def test_reconcile_wildlife_without_english_caption_suffix(vlm_animals):
+    deer = WildlifeResult("deer", 0.4, False, ("deer",))
+    reconciled = reconcile_wildlife_with_vlm(
+        clip_species={"deer": deer},
+        by_crop={(1, 3000): deer},
+        # "mare" (French for pond) must not be read as the English horse alias.
+        description="Un animal traverse la cour près de la mare.",
+        vlm_tags=[],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=RamTagVocabulary(),
+        vlm_animals=vlm_animals,
+        vlm_subjects=["animal"],
+        description_is_english=False,
+    )
+
+    assert reconciled.append_species == ()
+    assert reconciled.species["deer"].ram_tags == ("deer",)
 
 
 @pytest.mark.parametrize(

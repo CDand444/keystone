@@ -1,6 +1,7 @@
 name: Bug report
 description: Report a bug or UniFi Protect compatibility issue in Keystone
-labels: ["bug"]
+type: Bug
+labels: ["needs-triage"]
 body:
   - type: markdown
     attributes:
@@ -44,9 +45,11 @@ body:
     attributes:
       label: Installation method
       options:
+        - Home Assistant app
         - Docker Compose
         - Proxmox LXC script
         - Unraid (AIO)
+        - macOS / Homebrew
         - Native / systemd
         - Other
     validations:

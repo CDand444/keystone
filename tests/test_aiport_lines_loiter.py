@@ -166,14 +166,23 @@ def test_a2b_crossing_reported_immediately_with_counts():
 
     events, _ = _run(tr, _walk(0.35, 0.75, 6), t0=1_400)
     lines = _line_events(events)
-    assert len(lines) == 1, events  # crossing emitted despite 60s moving_interval
+    assert len(lines) > 1
     st = lines[0]
     assert st["status"] == "enter" and 1 <= st["level"] <= 99
     assert st["person"] == {"crosslineA2B": 1, "crosslineB2A": 0, "crosslineA2BAdd": 1, "crosslineB2AAdd": 0}
+    for update in lines[1:]:
+        assert update["status"] == "moving"
+        assert update["person"] == {"crosslineA2B": 1, "crosslineB2A": 0, "crosslineA2BAdd": 0, "crosslineB2AAdd": 0}
     crossing_ev = next(e for e in events if e.get("linesStatus"))
     assert crossing_ev["edgeType"] == "moving"
     assert crossing_ev["descriptors"][0]["lines"] == [1]
     assert crossing_ev["zonesStatus"]["1"]["status"] == "moving"  # zone reporting unchanged
+
+
+def test_slow_crossing_confirms_weak_person_on_second_observation():
+    tracker = _tracker(lines=parse_protect_lines(LINE_RAW), confirm_hits=2)
+    events, _ = _run(tracker, [[_det("person", 0.5, y, conf=0.65)] for y in (0.49, 0.51)])
+    assert _line_events(events)[0]["person"]["crosslineA2BAdd"] == 1
 
 
 def test_b2a_crossing_and_direction_filter():
@@ -323,6 +332,17 @@ def test_loiter_leave_on_disappearance():
     assert leave["loiterZonesStatus"] == {"1": {"status": "leave", "level": 90}}
 
 
+def test_reentry_wait_does_not_extend_a_loiter_alarm():
+    tr = _tracker(loiter_zones=parse_protect_loiter_zones(LOITER_RAW), reentry_ms=25_000)
+    person = _det("person", 0.055, 0.6)  # within the loiter zone, at the left edge
+    events, next_ms = _run(tr, [[person]] * 12, step=500)
+    assert _loiter_events(events)[0]["loiterZonesStatus"]["1"]["status"] == "enter"
+    events, _ = _run(tr, [[]] * 10, t0=next_ms, step=500)
+    (leave,) = [e for e in events if e["edgeType"] == "leave"]
+    assert leave["loiterZonesStatus"] == {"1": {"status": "leave", "level": 90}}
+    assert leave["clockWall"] == next_ms + tr.leave_grace_ms
+
+
 def test_exit_before_trigger_does_not_fire():
     tr = _tracker(loiter_zones=parse_protect_loiter_zones(LOITER_RAW))
     inside = [[_det("person", 0.3 + 0.01 * (i % 2), 0.6)] for i in range(6)]  # 2.5s inside
@@ -391,7 +411,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self, image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Detection]:
         return []
 
 

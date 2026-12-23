@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest"
 
+import { animalSummary } from "@/lib/animals"
 import demo from "@/test/fixtures/demo.json"
 import {
   cameraTotals,
+  captionLatencies,
   countCategories,
   deriveCameras,
   deriveServices,
@@ -12,6 +14,7 @@ import {
   matchesSearch,
   mergeFeed,
   overallHealth,
+  overviewSummary,
   providerLabel,
   resolveCameraName,
   safeThumb,
@@ -46,7 +49,186 @@ describe("formatters", () => {
   })
 })
 
+describe("captionLatencies", () => {
+  it("ignores events whose caption Keystone skipped", () => {
+    const feed: FeedEvent[] = [
+      { kind: "caption", elapsedMs: 300, captionSkipped: "object_type" },
+      { kind: "caption", elapsedMs: 9000 },
+      { kind: "speechToText", elapsedMs: 5000 },
+    ]
+    expect(captionLatencies({}, feed)).toEqual({ avg: 9000, last: 9000 })
+    expect(captionLatencies({}, [feed[0]])).toEqual({ avg: 0, last: 0 })
+  })
+})
+
 describe("acceleration", () => {
+  it("shows Core AI without assuming which compute unit is active", () => {
+    expect(detectAcceleration({
+      acceleration: { activeProviders: { embeddingsVision: "CoreAI" } },
+    })).toMatchObject({ label: "Core AI", hardware: false, models: [{ provider: "Core AI", hardware: false }] })
+  })
+
+  it("reports loaded CUDA sessions, CPU fallback and idle models", () => {
+    const view = (activeProviders: Record<string, string>) => detectAcceleration({
+      acceleration: { provider: "cuda", precision: "FP16", activeProviders },
+    })
+    const lazy = { faceEnhancer: "unloaded" }
+    const cuda = { ...lazy, faceDetector: "CUDAExecutionProvider" }
+    expect(view(cuda)).toMatchObject({
+      label: "CUDA · GPU", detail: "CUDAExecutionProvider on 1/1 loaded models", hardware: true,
+      models: [{ provider: "Unloaded", loaded: false }, { provider: "CUDA", hardware: true }],
+    })
+    const cpu = { ...lazy, faceRecognizer: "CPUExecutionProvider" }
+    expect(view({ ...cuda, ...cpu })).toMatchObject({ label: "CUDA + CPU", detail: "CUDAExecutionProvider on 1/2 loaded models" })
+    expect(view(cpu)).toMatchObject({ label: "CPU", hardware: false })
+    expect(view(lazy)).toMatchObject({ label: "Idle", hardware: false })
+    for (const providers of [cuda, cpu, lazy]) expect(view(providers).precision).toBeUndefined()
+  })
+
+  it("reports loaded MIGraphX sessions, CPU fallback and idle models", () => {
+    const view = (activeProviders: Record<string, string>) => detectAcceleration({
+      acceleration: { provider: "migraphx", precision: "FP16", activeProviders },
+    })
+    const lazy = { embeddingsText: "unloaded" }
+    const mgx = { ...lazy, embeddingsVision: "MIGraphXExecutionProvider" }
+    expect(view(mgx)).toMatchObject({
+      label: "MIGraphX · GPU", detail: "MIGraphXExecutionProvider on 1/1 loaded models", hardware: true,
+      models: [{ provider: "Unloaded", loaded: false }, { provider: "MIGraphX", hardware: true }],
+    })
+    const cpu = { ...lazy, aiportDetector: "CPUExecutionProvider" }
+    expect(view({ ...mgx, ...cpu })).toMatchObject({ label: "MIGraphX + CPU", detail: "MIGraphXExecutionProvider on 1/2 loaded models" })
+    expect(view(cpu)).toMatchObject({ label: "CPU", hardware: false })
+    expect(view(lazy)).toMatchObject({ label: "Idle", detail: "No MIGraphX sessions loaded", hardware: false })
+  })
+
+  it("shows active CoreML compute units and reflects CPU fallback", () => {
+    const acceleration = {
+      provider: "auto",
+      openvinoDevice: "AUTO:GPU,CPU",
+      coremlAvailable: true,
+      coremlComputeUnits: "CPUAndNeuralEngine",
+      coremlModelFormat: "MLProgram",
+      activeProviders: { faceDetector: "CoreMLExecutionProvider" },
+    }
+    expect(detectAcceleration({ acceleration })).toMatchObject({
+      label: "CoreML · ANE",
+      detail: "CoreML (CPUAndNeuralEngine)",
+      precision: "MLProgram",
+      hardware: true,
+      models: [{ key: "faceDetector", provider: "CoreML", hardware: true }],
+    })
+    expect(detectAcceleration({ acceleration: { ...acceleration, coremlComputeUnits: "CPUOnly" } }))
+      .toMatchObject({ label: "CoreML · CPU", hardware: false, models: [{ hardware: false }] })
+    expect(detectAcceleration({
+      acceleration: { ...acceleration, provider: "coreml", activeProviders: { faceDetector: "CPUExecutionProvider" } },
+    })).toMatchObject({ label: "CPU", hardware: false })
+    expect(detectAcceleration({
+      acceleration: {
+        provider: "auto",
+        openvinoDevice: "AUTO:GPU,CPU",
+        precision: "FP16",
+        activeProviders: { embeddingsVision: "OpenVINOExecutionProvider(AUTO:GPU,CPU)" },
+      },
+    })).toMatchObject({ label: "OpenVINO · AUTO:GPU,CPU", detail: "OpenVINO automatic device selection (AUTO:GPU,CPU)", precision: "FP16", hardware: false })
+    expect(detectAcceleration({
+      acceleration: {
+        provider: "auto",
+        openvinoDevice: "AUTO:GPU,CPU",
+        activeProviders: { embeddingsVision: "CPUExecutionProvider" },
+      },
+    })).toMatchObject({ label: "CPU", hardware: false })
+    expect(detectAcceleration({
+      acceleration: {
+        enabled: false,
+        provider: "openvino",
+        openvinoDevice: "GPU",
+        precision: "FP16",
+        ffmpegHwaccel: "auto",
+        activeProviders: { embeddingsVision: "CPUExecutionProvider" },
+        hardware: {
+          renderNodes: [],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: false, backend: "software", device: null },
+        },
+      },
+    })).toMatchObject({
+      label: "CPU",
+      detail: "Hardware acceleration disabled",
+      videoDecode: "Software · hardware decode disabled",
+      hardware: false,
+    })
+  })
+
+  it("reports OpenVINO CPU fallback, device names, and diagnostics", () => {
+    const reason = "OpenVINO found CPU and no accelerator matching AUTO:GPU,CPU."
+    const view = detectAcceleration({
+      acceleration: {
+        provider: "openvino",
+        openvinoDevice: "AUTO:GPU,CPU",
+        openvinoDevices: [{ id: "CPU", name: "Intel CPU" }],
+        diagnostics: ["Check intel-opencl-icd."],
+        activeProviders: { aiportDetector: "OpenVINOExecutionProvider(CPU)" },
+        fallbacks: { "aiport:yolox_tiny": { requestedProvider: "OpenVINOExecutionProvider(AUTO:GPU,CPU)", reason } },
+        hardware: {
+          renderNodes: [{ path: "/dev/dri/renderD129", gid: 104, accessible: true, vendor: "Intel", vendorId: "0x8086", deviceId: "0x4680" }],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: true, backend: "vaapi", device: "/dev/dri/renderD129" },
+        },
+      },
+      aiport: { pairedCameras: [{ hwaccelBackend: "vaapi" }] },
+    })
+    expect(view).toMatchObject({
+      label: "OpenVINO · CPU",
+      hardware: false,
+      models: [{ provider: "OpenVINO · CPU", hardware: false }],
+      devices: ["Intel 0x4680"],
+      videoDecode: "VA-API · active on 1 camera",
+      fallbacks: [{ model: "aiport:yolox_tiny", requestedProvider: "OpenVINO · AUTO:GPU,CPU", reason }],
+      diagnostics: ["Check intel-opencl-icd."],
+    })
+  })
+
+  it("shows verified OpenVINO devices and does not infer acceleration from settings", () => {
+    const activeProviders = { faceDetector: "OpenVINOExecutionProvider(GPU)" }
+    const openvinoDevices = [{ id: "GPU.0", name: "Intel UHD Graphics 770" }]
+    expect(detectAcceleration({ acceleration: { activeProviders, openvinoDevices } })).toMatchObject({
+      devices: ["Intel UHD Graphics 770"], hardware: true,
+    })
+    expect(detectAcceleration({
+      acceleration: {
+        activeProviders,
+        openvinoDevices,
+        hardware: {
+          renderNodes: [
+            { path: "/dev/dri/renderD128", accessible: true, gid: 109, vendor: "Intel", vendorId: "0x8086", deviceId: "0x4680" },
+          ],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: false, backend: "software", device: null },
+        },
+      },
+    }).devices).toEqual(["Intel UHD Graphics 770"])
+    expect(detectAcceleration({
+      acceleration: {
+        activeProviders,
+        openvinoDevices,
+        hardware: {
+          renderNodes: [
+            { path: "/dev/dri/renderD128", accessible: true, gid: 109, vendor: "Intel", vendorId: "0x8086", deviceId: "0x4680" },
+            { path: "/dev/dri/renderD129", accessible: true, gid: 109, vendor: "Intel", vendorId: "0x8086", deviceId: "0x56a0" },
+          ],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: false, backend: "software", device: null },
+        },
+      },
+    }).devices).toEqual(["Intel UHD Graphics 770", "Intel 0x4680", "Intel 0x56a0"])
+    expect(detectAcceleration({ acceleration: { activeProviders, openvinoDevices: [] } })).toMatchObject({
+      hardware: false, detail: "OpenVINO execution device unverified",
+    })
+    expect(detectAcceleration({
+      acceleration: { provider: "openvino", openvinoDevice: "GPU", activeProviders: { faceDetector: "CPUExecutionProvider" } },
+    })).toMatchObject({ label: "CPU", hardware: false })
+  })
+
   it("prefers the explicit label and lists per-model providers", () => {
     expect(detectAcceleration(status).label).toBe("OpenVINO · GPU")
     const live = detectAcceleration({
@@ -154,6 +336,12 @@ describe("activity feed", () => {
 })
 
 describe("services", () => {
+  it("shows a vision authentication error before a caption failure streak", () => {
+    const error = "OpenAI-compatible HTTP 401: check vision.api_key and backend permissions"
+    expect(service("vision", { ...status, vision: { ...status.vision, ready: false, lastError: error } }))
+      .toMatchObject({ tone: "error", state: "Failing", error })
+  })
+
   it("summarises every subsystem from the demo payload", () => {
     const control = service("control")
     expect(control).toMatchObject({ tone: "ok", state: "Online", headline: "Home NVR" })
@@ -223,8 +411,257 @@ describe("services", () => {
     expect(service("vision", {}, [])).toMatchObject({
       tone: "off",
       state: "Disabled",
-      disabledHint: "vision.provider, base_url, model",
+      disabledHint: "vision.provider, base_url, model (or provider: openvino)",
     })
+  })
+
+  it("shows the built-in OpenVINO caption model, its device and download progress", () => {
+    const base = { provider: "openvino", model: "qwen3-vl-4b", baseUrl: "", frameLayout: "strip" }
+    const local = {
+      model: "qwen3-vl-4b",
+      label: "Qwen3-VL 4B",
+      requestedDevice: "AUTO:GPU,CPU",
+      sizeBytes: 3_110_000_000,
+      repo: "OpenVINO/Qwen3-VL-4B-Instruct-int4-ov",
+      revision: "3ffb805d1a2b",
+    }
+    const downloading = service("vision", {
+      vision: { ...base, ready: false, local: { ...local, state: "downloading", downloadedBytes: 1_555_000_000 } },
+      worker: {},
+    }, [])
+    expect(downloading).toMatchObject({ tone: "info", state: "Downloading", headline: "Qwen3-VL 4B" })
+    expect(downloading.progress).toMatchObject({ label: "Downloading caption model", pct: 50 })
+    expect(downloading.error).toBeUndefined()
+
+    const ready = service("vision", {
+      vision: { ...base, ready: true, local: { ...local, state: "ready", device: "GPU", loadSeconds: 41.2 } },
+      worker: {},
+    }, [])
+    expect(ready).toMatchObject({ tone: "ok", state: "Ready", headlineMono: false })
+    expect(ready.headlineSub).toMatch(/^int4 · /)
+    expect(ready.chips[0]).toMatchObject({ label: "OpenVINO · GPU", tone: "info" })
+    expect(ready.rows.map((r) => r.label)).toEqual(["Latency", "Load time", "Revision"])
+    expect(ready.progress).toBeUndefined()
+
+    const cpu = service("vision", {
+      vision: {
+        ...base,
+        ready: true,
+        local: { ...local, state: "ready", device: "CPU", fallbackReason: "GPU: RuntimeError: out of memory" },
+      },
+      worker: {},
+    }, [])
+    expect(cpu.chips[0]).toMatchObject({ label: "OpenVINO · CPU", tone: "warn" })
+    expect(cpu.chips[0].title).toContain("Requested AUTO:GPU,CPU: GPU: RuntimeError")
+
+    const error = "RuntimeError: qwen3-vl-4b: config.json is missing and vision.auto_download is off"
+    const failed = service("vision", {
+      vision: { ...base, ready: false, lastError: error, local: { ...local, state: "failed", lastError: error } },
+      worker: {},
+    }, [])
+    expect(failed).toMatchObject({ tone: "error", state: "Failing", error, errorLabel: "Caption model error" })
+
+    // Each failed caption leaves the model idle until the next one reloads it: a streak is still Failing.
+    const reloading = service("vision", {
+      vision: { ...base, ready: false, local: { ...local, state: "idle" } },
+      worker: { completed: 1, failed: 3, captionConsecutiveFailed: 3, captionLastError: "RuntimeError: decoder exploded" },
+    }, [])
+    expect(reloading).toMatchObject({ tone: "error", state: "Failing", errorLabel: "3 caption jobs failed in a row" })
+  })
+
+  it("puts the caption model's run health on the vision card", () => {
+    const inference = {
+      "vlm:qwen3-vl-2b": { runs: 4, failures: 0 },
+      "clip:vision": { runs: 9, failures: 0 },
+    } as unknown as KeystoneStatus["inference"]
+    expect(modelsFor("vision", inference).map(([label]) => label)).toEqual(["vlm:qwen3-vl-2b"])
+  })
+
+  it("shows the last Protect Face Recognition setting separately from model readiness", () => {
+    const faces = { enabled: true, ready: true, nativeProtect: true }
+    const reportedAt = Date.UTC(2025, 0, 1, 12)
+    const off = service("faces", {
+      faces,
+      aiport: { enabled: true, connected: true, totalFaces: 2 },
+      control: { protectAiSettings: { faceRecognition: false }, protectFaceRecognitionUpdatedAtMs: reportedAt },
+    })
+    expect(off.state).toBe("Ready")
+    expect(off.noticeLabel).toBe("Protect last reported AI Key Face Recognition off")
+    expect(off.rows).toContainEqual({ label: "AI Key setting in Protect", value: "Off" })
+    expect(off.rows).toContainEqual({ label: "Last reported", value: new Date(reportedAt).toLocaleString() })
+
+    const on = service("faces", { faces, control: { protectAiSettings: { faceRecognition: true } } })
+    expect(on.rows).toContainEqual({ label: "AI Key setting in Protect", value: "On" })
+    expect(on.rows.some((row) => row.label === "Last reported")).toBe(false)
+    expect(on.notice).toBeUndefined()
+
+    const unknown = service("faces", { faces })
+    expect(unknown.rows).toContainEqual({ label: "AI Key setting in Protect", value: "Not reported" })
+    expect(unknown.notice).toBeUndefined()
+  })
+
+  it("hides the AI Key Face Recognition diagnostic for a standalone AI Port", () => {
+    const status: KeystoneStatus = {
+      faces: { enabled: true, ready: true, nativeProtect: true },
+      aiport: { enabled: true, connected: true, totalFaces: 2 },
+      control: { enabled: false },
+    }
+    const standalone = service("faces", status)
+    const withOldSetting = service("faces", {
+      ...status,
+      control: {
+        enabled: false,
+        protectAiSettings: { faceRecognition: false },
+        protectFaceRecognitionUpdatedAtMs: Date.UTC(2025, 0, 1, 12),
+      },
+    })
+    for (const face of [standalone, withOldSetting]) {
+      expect(face.state).toBe("Ready")
+      expect(face.rows.map((row) => row.label)).toEqual(["Matched"])
+      expect(face.noticeLabel).toBeUndefined()
+    }
+  })
+
+  describe("License plates", () => {
+    const lpr = { ...status.lpr, enabled: true, ready: true, nativeProtect: true }
+    const control = { enabled: true, protectVersion: "7.4.114", protectAiSettings: { lpr: false } }
+    const controlOn = { ...control, protectAiSettings: { lpr: true } }
+
+    it("warns when Protect reports License Plate Recognition off for a ready AI Key", () => {
+      const off = service("lpr", { lpr, control })
+      const on = service("lpr", { lpr, control: controlOn })
+
+      expect(off).toMatchObject({
+        title: "License plates",
+        tone: "warn",
+        state: "Off in Protect",
+        headline: on.headline,
+        chips: on.chips,
+        rows: on.rows,
+        noticeLabel: "Disabled in UniFi Protect",
+      })
+      expect(off.notice).toContain("Legacy Camera Enhancement → License Plate Recognition")
+      expect(off.notice).toContain("All Motion")
+    })
+
+    it("shows Ready without a notice when Protect enables License Plate Recognition", () => {
+      const on = service("lpr", { lpr, control: controlOn })
+      expect(on).toMatchObject({ tone: "ok", state: "Ready" })
+      expect(on.noticeLabel).toBeUndefined()
+      expect(on.notice).toBeUndefined()
+    })
+
+    it.each([
+      ["setting unreported", { control: { ...control, protectAiSettings: {} } }, "Ready"],
+      ["control disabled", { control: { ...control, enabled: false } }, "Ready"],
+      ["native Protect disabled", { lpr: { ...lpr, nativeProtect: false } }, "Ready"],
+      ["LPR disabled", { lpr: { ...lpr, enabled: false } }, "Off"],
+      ["model loading", { lpr: { ...lpr, ready: false } }, "Loading"],
+      ["model load error", { lpr: { ...lpr, ready: false, lastError: "Model load failed" } }, "Error"],
+    ] satisfies [string, KeystoneStatus, string][])("preserves the card with %s", (_case, overrides, state) => {
+      const card = service("lpr", { lpr, control, ...overrides })
+      expect(card.state).toBe(state)
+      expect(card.notice).toBeUndefined()
+    })
+
+    it.each([
+      ["Degraded", { failing: false, consecutiveFailures: 1 }],
+      ["Failing", { failing: true, consecutiveFailures: 3 }],
+    ] as const)("keeps the Protect notice when inference is %s", (state, health) => {
+      const card = service("lpr", { lpr, control, inference: { "lpr:detector": health } })
+      expect(card.state).toBe(state)
+      expect(card.noticeLabel).toBe("Disabled in UniFi Protect")
+      expect(card.notice).toContain("All Motion")
+    })
+  })
+
+  it("flags Speech to text when Protect disables enableSTT and notes postVLM=false on Vision", () => {
+    const sttOff: KeystoneStatus = {
+      ...status,
+      control: { ...status.control, protectAiSettings: { ram: true, stt: false, aiSummary: false } },
+      stt: { ...status.stt, enabled: true, ready: true, protectEnabled: false },
+      vision: { ...status.vision, protectAiSummary: false },
+    }
+    const speech = service("stt", sttOff)
+    expect(speech).toMatchObject({
+      tone: "warn",
+      state: "Off in Protect",
+      noticeLabel: "Disabled in UniFi Protect",
+    })
+    expect(speech.notice).toContain("Basic Understanding")
+
+    const vision = service("vision", sttOff)
+    expect(vision).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(vision.chips.map((c) => c.label)).toContain("Protect AI Summary off")
+
+    const feed = mergeFeed(events, activity, sttOff.cameras)
+    const health = overallHealth(deriveServices(sttOff, events, feed))
+    expect(health).toMatchObject({ tone: "warn", title: "Speech to text needs attention" })
+    expect(health.attention.map((s) => s.id)).toEqual(["stt"])
+
+    const sttOn: KeystoneStatus = {
+      ...status,
+      control: { ...status.control, protectAiSettings: { ram: true, stt: true, aiSummary: true } },
+      stt: { ...status.stt, enabled: true, ready: true, protectEnabled: true },
+      vision: { ...status.vision, protectAiSummary: true },
+    }
+    const speechOn = service("stt", sttOn)
+    expect(speechOn).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(speechOn.notice).toBeUndefined()
+    expect(service("vision", sttOn).chips.map((c) => c.label)).not.toContain("Protect AI Summary off")
+
+    // Protect 7.3 consoles have separate AI Summary / Speech-to-Text toggles, not Basic Understanding.
+    const legacyOff: KeystoneStatus = {
+      ...sttOff,
+      control: { ...sttOff.control, protectVersion: "7.3.74" },
+    }
+    const legacySpeech = service("stt", legacyOff)
+    expect(legacySpeech.notice).toContain("Settings → Intelligence")
+    expect(legacySpeech.notice).not.toContain("Basic Understanding")
+    const legacyChip = service("vision", legacyOff).chips.find((c) => c.label === "Protect AI Summary off")
+    expect(legacyChip?.title).toContain("Settings → Intelligence")
+    expect(legacyChip?.title).not.toContain("Basic Understanding")
+  })
+
+  it.each([
+    ["unreachable", "error", "Protect can't reach database"],
+    ["not_saving", "warn", "Not saving results"],
+    ["query_failed", "warn", "Database check failed"],
+  ] as const)("shows search database state %s even when the search channel is online", (state, tone, label) => {
+    const input: KeystoneStatus = {
+      ...status,
+      searchDb: { monitored: true, state, message: "Check the search database." },
+    }
+    const services = deriveServices(input, [], [])
+    const search = services.find((s) => s.id === "search")
+    expect(search).toMatchObject({ tone, state: label, error: "Check the search database." })
+    expect(search?.rows).toContainEqual({ label: "Search database", value: label })
+    expect(overallHealth(services).attention.map((s) => s.id)).toEqual(["search"])
+  })
+
+  it("keeps a search channel error over a database warning", () => {
+    const search = service("search", {
+      ...status,
+      search: { ...status.search, connected: false, lastError: "Search channel failed." },
+      searchDb: { monitored: true, state: "query_failed", message: "Check the search database." },
+    })
+    expect(search).toMatchObject({ tone: "error", state: "Error", error: "Search channel failed." })
+    expect(search.errorLabel).toBeUndefined()
+    expect(search.rows).toContainEqual({ label: "Search database", value: "Database check failed" })
+  })
+
+  it.each([
+    ["connected", "Protect connected 2m ago"],
+    ["waiting", "Waiting for Protect"],
+    ["not_monitored", "Not checked"],
+    [undefined, "Not checked"],
+  ] as const)("shows search database state %s without changing the online tone", (state, label) => {
+    const search = service("search", {
+      ...status,
+      searchDb: state ? { state, lastSessionSecondsAgo: 120 } : undefined,
+    })
+    expect(search).toMatchObject({ tone: "ok", state: "Online" })
+    expect(search.rows).toContainEqual({ label: "Search database", value: label })
   })
 
   it("rolls subsystem tones up into one headline", () => {
@@ -240,15 +677,190 @@ describe("services", () => {
     expect(health.attention.map((s) => s.id)).toEqual(["control"])
   })
 
+  it("counts the AI Port once and identifies the cameras missing analyzed frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true },
+      { name: "Garage", analyzerStalled: true },
+      { name: "Porch", framesAnalyzed: 0 },
+    ] } }
+    const services = deriveServices(input, [], [])
+    expect(services.find((s) => s.id === "aiport")).toMatchObject({
+      tone: "warn", notice: "No frames analyzed for at least three minutes on Back gate, Garage.",
+    })
+    const health = overallHealth(services)
+    expect(health.attention.map((s) => s.id)).toEqual(["aiport"])
+    expect(health.detail).toBe("7 of 8 services healthy")
+  })
+
+  it("names AI Port cameras whose analysis fell behind live video", () => {
+    const lagging = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true, analyzerLagMs: 9_000 },
+      { name: "Garage", analyzerLagMs: 16_400 },
+      { name: "Porch", analyzerLagMs: 4_999 },
+    ] } }
+    expect(service("aiport", lagging, [])).toMatchObject({
+      tone: "warn",
+      state: "No analyzed frames",
+      notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
+        + "behind live video on Garage (16 s), so detections reached Protect late. Turn on hardware acceleration "
+        + "or use a smaller detector.",
+    })
+    const healthy = { ...status, aiport: { ...status.aiport, pairedCameras: [{ name: "Porch", analyzerLagMs: 5_000 }] } }
+    expect(service("aiport", healthy, [])).toMatchObject({
+      tone: "warn", state: "Analysis behind", notice: expect.stringContaining("on Porch (5 s)"),
+    })
+  })
+
+  it("keeps the AI Port online below five recently skipped frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Porch", framesDropped: 100, analyzerDroppedRecent: 4 },
+    ] } }
+    const aiport = service("aiport", input, [])
+    expect(aiport).toMatchObject({ tone: "ok", state: "Online" })
+    expect(aiport.notice).toBeUndefined()
+  })
+
+  it("warns when an AI Port camera recently skipped five frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Porch", analyzerDroppedRecent: 5 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "Analysis behind",
+      notice: "In the last five minutes, analysis skipped frames to stay live on Porch (5 skipped). "
+        + "Turn on hardware acceleration or use a smaller detector.",
+    })
+  })
+
+  it("combines AI Port analysis notices and lists each camera only once", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true, analyzerDroppedRecent: 10 },
+      { name: "Garage", analyzerLagMs: 5_000, analyzerDroppedRecent: 8 },
+      { name: "Porch", analyzerLagMs: 4_999, analyzerDroppedRecent: 6 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "No analyzed frames",
+      notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
+        + "behind live video on Garage (5 s), so detections reached Protect late. Turn on hardware acceleration "
+        + "or use a smaller detector. In the last five minutes, analysis skipped frames to stay live on Porch (6 skipped). "
+        + "Turn on hardware acceleration or use a smaller detector.",
+    })
+  })
+
   it("renders an empty status without throwing", () => {
     const services = deriveServices({}, [], [])
-    expect(services).toHaveLength(8)
+    expect(services).toHaveLength(9)
     expect(services.find((s) => s.id === "aiport")).toMatchObject({ state: "Off" })
     expect(overallHealth(services).tone).not.toBe("ok")
+  })
+
+  it("warns when paired cameras need H.264 for live view and recording", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", avcIncompatible: true },
+      { name: "Garage", avcIncompatible: true },
+      { name: "Porch", analyzerLagMs: 9_000 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "H.264 required",
+      notice: expect.stringContaining(
+        "High live view and recording are unavailable on Back gate, Garage because the main stream is not H.264. "
+        + "Set the camera's main stream encoding to H.264.",
+      ),
+    })
+  })
+
+  it("keeps the H.264 notice when an analyzer stall or connection error takes priority", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Garage", avcIncompatible: true, analyzerStalled: true },
+    ] } }
+    const notice = expect.stringContaining("High live view and recording are unavailable on Garage because the main stream is not H.264.")
+    expect(service("aiport", input, [])).toMatchObject({ tone: "warn", state: "No analyzed frames", notice })
+    const disconnected = { ...input, aiport: { ...input.aiport, connected: false, lastError: "Connection failed" } }
+    expect(service("aiport", disconnected, [])).toMatchObject({ tone: "error", state: "Error", notice })
+  })
+
+  it("treats AI-Port-only mode (control disabled) as operational when AI Port is online", () => {
+    const standalone: KeystoneStatus = {
+      control: { enabled: false, adopted: false, connected: false },
+      embeddings: { enabled: false },
+      vision: { provider: "disabled", model: "" },
+      aiport: { enabled: true, connected: true, adopted: true, model: "UP AI PORT X", pairedCameras: [] },
+    }
+    const services = deriveServices(standalone, [], [])
+    expect(services.find((s) => s.id === "control")).toMatchObject({
+      tone: "off",
+      state: "Off",
+      disabledHint: "device.enabled: true",
+    })
+    expect(overallHealth(services)).toMatchObject({
+      tone: "ok",
+      title: "All systems operational",
+      detail: "1 of 1 services healthy",
+    })
+    expect(overviewSummary(standalone)).toEqual({
+      subtitle: "Standalone Virtual AI Port for UniFi Protect",
+      adoption: "AI Port adopted",
+    })
+    expect(overviewSummary({ ...standalone, aiport: { ...standalone.aiport, adopted: false } })).toEqual({
+      subtitle: "Standalone Virtual AI Port for UniFi Protect",
+      adoption: "Waiting for AI Port adoption in UniFi Protect",
+    })
   })
 })
 
 describe("cameras", () => {
+  it("shows the paired camera name alongside its MAC and falls back to the MAC alone", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "021122334401", name: "Front Porch" },
+          { deviceId: "021122334402" },
+        ],
+      },
+    })
+    expect(cameras).toMatchObject([
+      { id: "021122334401", name: "Front Porch", showId: true },
+      { id: "021122334402", name: "021122334402", showId: false },
+    ])
+  })
+
+  it("includes the H.264 relay warning with diagnostic details when available", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "a", avcIncompatible: true, relayError: "VA-API could not open the encoder" },
+          { deviceId: "b", avcIncompatible: true },
+          { deviceId: "c", relayRunning: true },
+        ],
+      },
+    })
+    expect(cameras).toMatchObject([
+      { state: "idle", relayWarning: "VA-API could not open the encoder" },
+      { state: "idle", relayWarning: expect.stringContaining("H.264") },
+      { state: "live", relayWarning: null },
+    ])
+    expect(cameraTotals(cameras).streaming).toBe(1)
+  })
+
+  it("labels VideoToolbox and VA-API with support for older status payloads", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "a", hwaccelBackend: "videotoolbox", vaapiActive: false },
+          { deviceId: "b", hwaccelBackend: "vaapi" },
+          { deviceId: "c", vaapiActive: true },
+          { deviceId: "d", hwaccelBackend: null, vaapiActive: true },
+        ],
+      },
+    })
+    expect(cameras.map((cam) => cam.hwaccelLabel)).toEqual(["VideoToolbox", "VA-API", "VA-API", null])
+  })
+
   const cams = deriveCameras(status)
 
   it("derives streaming state, channels and detections", () => {
@@ -349,5 +961,46 @@ describe("GPU watchdog", () => {
     const view = accel({ restartOnLoss: false, lossDetectedAt: 1, lossModel: "face:scrfd_2.5g" })
     expect(view.warning).toContain("first seen in face:scrfd_2.5g")
     expect(view.warning).toContain("acceleration.restart_on_gpu_loss")
+  })
+})
+
+describe("Animal recognition service", () => {
+  const active = { ...status, enhance: { enabled: false }, animalReview: true, animalReid: { enabled: true } }
+
+  it("counts an enabled lazy session without inventing timing or provider data", () => {
+    const cards = deriveServices(active, [], [])
+    expect(cards).toHaveLength(9)
+    expect(cards.filter((card) => card.tone !== "off")).toHaveLength(8)
+    expect(service("animals", active)).toMatchObject({
+      state: "Ready", manageAnimals: true, rows: [], chips: [{ label: "Pet Recognition Base" }],
+    })
+    expect(service("animals", {})).toMatchObject({ state: "Off", manageAnimals: false })
+    expect(service("animals", { ...active, animalReid: { enabled: false } })).toMatchObject({
+      state: "Off", manageAnimals: true,
+    })
+  })
+
+  it("shows activity and both load and session errors", () => {
+    expect(service("animals", { animalReid: { enabled: true, running: true } }).state).toBe("Running")
+    expect(service("animals", { animalReid: { enabled: true, loadError: "load" } }).state).toBe("Error")
+    expect(service("animals", { ...active, inference: { "pet-reid": { consecutiveFailures: 1 } } }).state).toBe("Error")
+  })
+
+  it("separates automatic and confirmed matches and counts actual photos", () => {
+    const counts = animalSummary([{ refs: [{ id: "x", photo: true }, { id: "y", photo: false }] }], [
+      { identity: "one", review: "one", inferenceMs: 120 },
+      { identity: "one", review: null },
+      { identity: "one", review: "foreign", inferenceMs: 100 },
+      { identity: "unknown", review: "foreign" },
+    ])
+    const input = { ...active, inference: { "pet-reid": { provider: "OpenVINO(GPU)", lastSuccessAt: 1234567890000 } } }
+    const card = (shadow: boolean) => deriveServices(input, [], [], {
+      ...counts, integration: { enabled: true, shadow, publish: true }, protectReady: true,
+    }).find((s) => s.id === "animals")!
+    expect(card(true).stats?.map((s) => s.value)).toEqual(["3 / 4", "1", "1"])
+    expect(counts.photos).toBe(1)
+    expect(card(true).chips[1].label).toBe("OpenVINO · GPU")
+    expect(card(true).rows.map((r) => r.value)).toEqual(["110 ms", expect.any(String), "On", "Off"])
+    expect(card(false).rows.at(-1)?.value).toBe("On")
   })
 })

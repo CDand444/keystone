@@ -19,7 +19,15 @@ import pytest
 from PIL import Image
 
 from keystone import embedder as embedder_mod
-from keystone.aiport import AiPortService, PairedCameraState, analyzer_video_filter
+from keystone.aiport import (
+    AiPortService,
+    AnalyzerSnapshotFrames,
+    PairedCameraState,
+    analyzer_video_filter,
+    build_analyzer_ffmpeg_args,
+    iter_jpeg_frames,
+)
+from keystone.aiport_camera_clock import CameraClock
 from keystone.aiport_detector import (
     SmartDetectTracker,
     SmartZone,
@@ -47,6 +55,10 @@ def test_resource_tuning_defaults_are_backward_compatible(tmp_path: Path):
     assert cfg.embeddings.lazy_text_model is True
     assert cfg.embeddings.text_model_idle_unload_seconds == 0
     assert cfg.aiport.analyze_max_width == 960  # identical to the old hardcoded scale=960
+    assert cfg.aiport.snapshot_max_width == 1920  # Full HD snapshots, as advertised to Protect
+    assert cfg.aiport.motion_crops == 0  # snapshot-res motion crops cost inference, so they're opt-in
+    assert cfg.aiport.motion_crop_types == ["animal"]
+    assert cfg.aiport.motion_crop_clip_animals is True
 
 
 def test_resource_tuning_yaml_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -62,6 +74,10 @@ embeddings:
   text_model_idle_unload_seconds: 600
 aiport:
   analyze_max_width: 641
+  snapshot_max_width: 1281
+  motion_crops: 2
+  motion_crop_types: [animal, PERSON]
+  motion_crop_clip_animals: false
 """,
         encoding="utf-8",
     )
@@ -70,6 +86,10 @@ aiport:
         "KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL",
         "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS",
         "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH",
+        "KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH",
+        "KEYSTONE_AIPORT_MOTION_CROPS",
+        "KEYSTONE_AIPORT_MOTION_CROP_TYPES",
+        "KEYSTONE_AIPORT_MOTION_CROP_CLIP_ANIMALS",
     ):
         monkeypatch.delenv(name, raising=False)
     cfg = load_config(cfg_file)
@@ -77,16 +97,28 @@ aiport:
     assert cfg.embeddings.lazy_text_model is False
     assert cfg.embeddings.text_model_idle_unload_seconds == 600
     assert cfg.aiport.analyze_max_width == 640  # rounded down to an even width
+    assert cfg.aiport.snapshot_max_width == 1280
+    assert cfg.aiport.motion_crops == 2
+    assert cfg.aiport.motion_crop_types == ["animal", "person"]
+    assert cfg.aiport.motion_crop_clip_animals is False
 
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_QUANTIZATION", "float16")
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL", "yes")
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS", "120")
     monkeypatch.setenv("KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH", "416")
+    monkeypatch.setenv("KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH", "0")
+    monkeypatch.setenv("KEYSTONE_AIPORT_MOTION_CROPS", "1")
+    monkeypatch.setenv("KEYSTONE_AIPORT_MOTION_CROP_TYPES", "animal,vehicle")
+    monkeypatch.setenv("KEYSTONE_AIPORT_MOTION_CROP_CLIP_ANIMALS", "true")
     cfg = load_config(cfg_file)
     assert cfg.embeddings.quantization == "fp16"
     assert cfg.embeddings.lazy_text_model is True
     assert cfg.embeddings.text_model_idle_unload_seconds == 120
     assert cfg.aiport.analyze_max_width == 416
+    assert cfg.aiport.snapshot_max_width == 0  # 0 turns the snapshot output off
+    assert cfg.aiport.motion_crops == 1
+    assert cfg.aiport.motion_crop_types == ["animal", "vehicle"]
+    assert cfg.aiport.motion_crop_clip_animals is True
 
 
 @pytest.mark.parametrize(
@@ -97,6 +129,15 @@ aiport:
         ("embeddings", "text_model_idle_unload_seconds", -1, "idle_unload"),
         ("aiport", "analyze_max_width", 319, "analyze_max_width"),
         ("aiport", "analyze_max_width", 0, "analyze_max_width"),
+        ("aiport", "snapshot_max_width", 319, "snapshot_max_width"),
+        ("aiport", "snapshot_max_width", -2, "snapshot_max_width"),
+        ("aiport", "motion_crops", -1, "motion_crops"),
+        ("aiport", "motion_crops", 5, "motion_crops"),
+        ("aiport", "motion_crops", True, "motion_crops"),
+        ("aiport", "motion_crops", 1.5, "motion_crops"),
+        ("aiport", "motion_crop_types", [], "motion_crop_types"),
+        ("aiport", "motion_crop_types", ["squirrel"], "motion_crop_types"),
+        ("aiport", "motion_crop_clip_animals", 1, "motion_crop_clip_animals"),
     ],
 )
 def test_resource_tuning_rejects_invalid_values(tmp_path: Path, section, attr, value, match):
@@ -145,6 +186,8 @@ class _FakeOrt:
         class _Input:
             def __init__(self, name: str) -> None:
                 self.name = name
+                self.shape = ["batch", "sequence"] if name != "pixel_values" else ["batch", 3, 224, 224]
+                self.type = "tensor(float)" if name == "pixel_values" else "tensor(int64)"
 
         class InferenceSession:
             def __init__(self, path: str, opts=None, providers=None) -> None:
@@ -163,10 +206,14 @@ class _FakeOrt:
                     _Input("pixel_values")
                 ]
 
+            def get_outputs(self):
+                return [types.SimpleNamespace(name="text_embeds" if self.is_text else "image_embeds")]
+
             def run(self, outputs, inputs):
                 if self.is_text:
-                    vec = np.zeros((1, CLIP_DIM), dtype=np.float32)
-                    vec[0, int(inputs["input_ids"].sum()) % CLIP_DIM] = 1.0
+                    ids = inputs["input_ids"]
+                    vec = np.zeros((len(ids), CLIP_DIM), dtype=np.float32)
+                    vec[np.arange(len(ids)), ids.sum(axis=1) % CLIP_DIM] = 1.0
                     return [vec]
                 n = inputs["pixel_values"].shape[0]
                 return [np.ones((n, CLIP_DIM), dtype=np.float32)]
@@ -306,7 +353,11 @@ async def test_missing_quantized_files_fail_fast_offline(
         await emb.prepare()
 
 
-async def test_idle_unload_and_transparent_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_idle_unload_and_transparent_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, advance_clock
+):
+    clock = types.SimpleNamespace(monotonic=asyncio.get_running_loop().time)
+    monkeypatch.setattr(embedder_mod, "time", clock)
     fake = _install_fakes(monkeypatch)
     model_dir = tmp_path / "clip"
     _seed_model_dir(model_dir, "int8")
@@ -318,17 +369,16 @@ async def test_idle_unload_and_transparent_reload(tmp_path: Path, monkeypatch: p
             text_model_idle_unload_seconds=1,
         )
     )
-    emb.text_idle_unload_seconds = 0.1  # speed the test up
     await emb.prepare()
     first = await emb.embed_text("person at the door")
     assert emb.text_model_loaded is True
 
-    await asyncio.sleep(0.05)
+    await advance_clock(0.5)
     await emb.embed_text("still active")  # re-arms the idle timer
-    await asyncio.sleep(0.07)
-    assert emb.text_model_loaded is True  # 0.07s since last use < 0.1s
+    await advance_clock(0.7)
+    assert emb.text_model_loaded is True  # past the original deadline, before the new one
 
-    await asyncio.sleep(0.15)
+    await advance_clock(0.4)
     assert emb.text_model_loaded is False
     assert emb.text_model_unloads == 1
     # Vision keeps working while the text encoder is unloaded
@@ -392,6 +442,128 @@ def test_analyzer_video_filter_strings():
     )
 
 
+def test_analyzer_snapshot_filter_graphs():
+    det = "scale=w='trunc(min(iw,960)/2)*2':h=-2"
+    snap = "scale=w='trunc(min(iw,1920)/2)*2':h=-2"
+    assert analyzer_video_filter(1.0, 960, snapshot_max_width=1920) == (
+        f"[0:v:0]fps=1.0,split=2[d][s];[d]{det}[det];[s]{snap}[snap]"
+    )
+    assert analyzer_video_filter(1.0, 960, hwaccel="videotoolbox", snapshot_max_width=1920) == (
+        f"[0:v:0]fps=1.0,hwdownload,format=nv12,split=2[d][s];[d]{det}[det];[s]{snap}[snap]"
+    )
+    # VA-API scales both branches on the GPU and downloads only the two scaled frames
+    assert analyzer_video_filter(1.0, 960, hwaccel="vaapi", snapshot_max_width=1920) == (
+        "[0:v:0]fps=1.0,split=2[d][s];"
+        "[d]scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12[det];"
+        "[s]scale_vaapi=w='trunc(min(iw,1920)/2)*2':h=-2:format=nv12,hwdownload,format=nv12[snap]"
+    )
+
+
+def test_snapshot_output_keeps_detector_output_last_for_camera_clock():
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg",
+        stream_url="rtsp://192.0.2.10/s1",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        snapshot_max_width=1920,
+        snapshot_fd=7,
+    )
+    jpeg = ["-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg"]
+    assert args[args.index("-i") :] == [
+        "-i", "rtsp://192.0.2.10/s1",
+        "-filter_complex", analyzer_video_filter(1.0, 960, snapshot_max_width=1920),
+        "-map", "[snap]", "-q:v", "3", *jpeg, "pipe:7",
+        "-an", "-map", "[det]", "-q:v", "4", *jpeg, "pipe:1",
+    ]
+
+    clocked = CameraClock.ffmpeg_args(args, 9)
+    # The probe output lands between the two JPEG outputs; frame stats stay on the detector output.
+    assert clocked.index("pipe:7") < clocked.index("pipe:9") < clocked.index("-an")
+    assert clocked[-3:] == ["-stats_mux_pre_fmt", "keystone_frame {pts} {tb}", "pipe:1"]
+
+
+def _encode(img: Image.Image) -> bytes:
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+async def test_snapshot_frames_pair_by_order_and_time_out():
+    frames = AnalyzerSnapshotFrames()
+    writer = os.dup(frames.write_fd)  # stands in for ffmpeg's inherited copy
+    await frames.start()
+    try:
+        jpegs = [_encode(Image.new("RGB", (64, 36), (i * 20, 0, 0))) for i in range(10)]
+        os.write(writer, jpegs[0] + jpegs[1][:50])  # second frame arrives split across writes
+        assert await frames.frame(1) == jpegs[0]
+        assert await frames.frame(2, timeout=0.05) is None  # incomplete: wait, then give up
+        os.write(writer, jpegs[1][50:] + b"".join(jpegs[2:]))
+        # ffmpeg may run well ahead of a slow detector; earlier frames must survive until used.
+        assert await frames.frame(2) == jpegs[1]
+        assert await frames.frame(10) == jpegs[9]
+        frames.advance(5)
+        assert await frames.frame(4) is None  # the analyzer moved past it
+        assert await frames.frame(5) == jpegs[4]
+        frames.advance(12)
+        os.write(writer, jpegs[0] + jpegs[1])  # frames 11 and 12
+        assert await frames.frame(12) == jpegs[1]
+        assert await frames.frame(11) is None  # arrived after the analyzer had moved on
+    finally:
+        os.close(writer)
+    assert await frames.frame(13) is None  # EOF ends the wait without the timeout
+    frames.close()
+
+
+def test_iter_jpeg_frames_keeps_partial_tail():
+    a, b = _encode(Image.new("RGB", (8, 8))), _encode(Image.new("RGB", (8, 8), "white"))
+    buf = bytearray(b"junk" + a + b[:10])
+    assert list(iter_jpeg_frames(buf)) == [a]
+    assert bytes(buf) == b[:10]
+    buf.extend(b[10:])
+    assert list(iter_jpeg_frames(buf)) == [b]
+    assert buf == bytearray()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_snapshot_output_pairs_frames_with_real_ffmpeg(tmp_path: Path):
+    video = tmp_path / "src.mp4"
+    # Uniform frames whose brightness encodes the frame number, upscaled to 1080p.
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+         "color=c=black:s=16x9:r=4,geq=lum='mod(N*29\\,200)+20':cb=128:cr=128,scale=1920:1080",
+         "-t", "2", "-y", str(video)],
+        check=True,
+    )
+    snap_path = tmp_path / "snap.mjpeg"
+    snap_fd = os.open(snap_path, os.O_WRONLY | os.O_CREAT)
+    try:
+        args = build_analyzer_ffmpeg_args(
+            ffmpeg_path="ffmpeg",
+            stream_url=str(video),
+            detect_fps=4,
+            analyze_max_width=640,
+            snapshot_max_width=1920,
+            snapshot_fd=snap_fd,
+        )
+        i = args.index("-rtsp_transport")
+        del args[i : i + 2]  # RTSP-only input option
+        out = subprocess.run(args, capture_output=True, check=True, pass_fds=(snap_fd,))
+    finally:
+        os.close(snap_fd)
+    det = list(iter_jpeg_frames(bytearray(out.stdout)))
+    snap = list(iter_jpeg_frames(bytearray(snap_path.read_bytes())))
+    assert len(det) == len(snap) >= 6
+
+    def luma(data: bytes) -> float:
+        with Image.open(BytesIO(data)) as img:
+            return float(np.asarray(img.convert("L")).mean())
+
+    for d, s in zip(det, snap, strict=True):
+        assert _jpeg_size(d) == (640, 360)
+        assert _jpeg_size(s) == (1920, 1080)
+        assert abs(luma(d) - luma(s)) < 3  # same source frame
+
+
 def _jpeg_size(data: bytes) -> tuple[int, int]:
     with Image.open(BytesIO(data)) as img:
         return img.size
@@ -425,18 +597,23 @@ def test_analyzer_filter_with_real_ffmpeg(tmp_path: Path, src: str, max_width: i
     assert _jpeg_size(out.stdout) == expected
 
 
-async def test_analyzer_loop_uses_configured_width(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("snapshot_width", [1920, 416, 0])
+async def test_analyzer_loop_uses_configured_width(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snapshot_width: int
+):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.aiport.enabled = True
+    cfg.acceleration.ffmpeg_hwaccel = "none"
     cfg.aiport.analyze_max_width = 416
+    cfg.aiport.snapshot_max_width = snapshot_width
     cfg.resolve_defaults()
 
     class _NoopDetector:
         async def prepare(self) -> None:
             return None
 
-        async def detect(self, image_bytes: bytes):
+        async def detect(self, image_bytes: bytes, *, confidence_threshold: float | None = None):
             return []
 
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_NoopDetector())  # type: ignore[arg-type]
@@ -452,8 +629,16 @@ async def test_analyzer_loop_uses_configured_width(tmp_path: Path, monkeypatch: 
 
     monkeypatch.setattr("keystone.aiport.asyncio.create_subprocess_exec", fake_exec)
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
-    vf = captured[0][captured[0].index("-vf") + 1]
-    assert vf == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
+    cmd = captured[0]
+    if snapshot_width > 416:
+        assert "-vf" not in cmd
+        assert cmd[cmd.index("-filter_complex") + 1] == (
+            "[0:v:0]fps=1.0,split=2[d][s];[d]scale=w='trunc(min(iw,416)/2)*2':h=-2[det];"
+            "[s]scale=w='trunc(min(iw,1920)/2)*2':h=-2[snap]"
+        )
+    else:  # a snapshot cap at or under the analyzer width adds no second output
+        assert "-filter_complex" not in cmd
+        assert cmd[cmd.index("-vf") + 1] == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
 
 
 # ---------------------------------------------------------------------------
@@ -515,10 +700,10 @@ def test_detection_coordinates_and_zones_identical_across_widths(variant: str):
         results[width] = (d.box_1000, d.box_norm, tracker._matching_zones(d))
         crop, cw, ch = crop_detection_jpeg(_frame(width, height), d.box_norm)
         assert _jpeg_size(crop) == (cw, ch)
-        # Crop aspect tracks the normalized box aspect regardless of frame resolution
-        bw = (d.box_norm[2] - d.box_norm[0]) * width
+        # Square (Protect lays snapshots out as squares), sized from the box's long side
         bh = (d.box_norm[3] - d.box_norm[1]) * height
-        assert abs(cw / ch - bw / bh) < 0.08
+        assert cw == ch
+        assert abs(cw - min(512, round(bh * 1.3))) <= 2
 
     ref_box, ref_norm, ref_zones = results[960]
     assert ref_box == (412, 300, 125, 450)
@@ -556,6 +741,50 @@ def test_min_box_floor_scales_with_analyzer_width():
         assert _detector_for_frame("yolox_m", width, height, tiny)._detect_sync(_frame(width, height)) == []
 
 
+def test_crop_pass_maps_boxes_to_the_frame_and_drops_objects_cut_by_its_edges():
+    image = _frame(1920, 1080)
+    # The fake model sees one 640-pixel crop at its native size: these boxes are crop fractions.
+    cat = _detector_for_frame("yolox_m", 640, 640, (0.25, 0.25, 0.3125, 0.3125), cls_id=15)
+    width, height = cat.crop_size(image)
+    assert (width, height) == (640 / 1920, 640 / 1080)
+    inside = (0.4, 0.2, 0.4 + width, 0.2 + height)  # pixels 768..1408 x 216..856
+    [d] = cat._detect_crops_sync(image, [inside])
+    assert d.object_type == "animal"
+    assert d.from_crop is True
+    assert d.box_norm == pytest.approx((928 / 1920, 376 / 1080, 968 / 1920, 416 / 1080))
+    assert d.box_1000 == (483, 348, 21, 37)
+    # Out-of-range crop bounds are clamped and inverted/empty bounds are skipped cleanly.
+    assert cat._detect_crops_sync(image, [(0.5, 0.5, 0.2, 0.2), (1.1, 0.0, 1.3, 0.5)]) == []
+    [clamped] = cat._detect_crops_sync(image, [(-0.2, -0.1, width, height)])
+    assert all(0.0 <= coord <= 1.0 for coord in clamped.box_norm)
+    # Overlapping crops find the same cat once; a separate crop finds a separate one.
+    overlapping = (inside[0] + 5 / 1920, inside[1], inside[2] + 5 / 1920, inside[3])
+    elsewhere = (0.0, inside[1], width, inside[3])
+    found = cat._detect_crops_sync(image, [inside, overlapping, elsewhere])
+    assert sorted(round(d.box_norm[0] * 1920) for d in found) in ([160, 928], [160, 933])
+
+    left_edge = _detector_for_frame("yolox_m", 640, 640, (0.0, 0.25, 0.0625, 0.3125), cls_id=15)
+    assert left_edge._detect_crops_sync(image, [inside]) == []  # the whole-frame pass sees all of it
+    [d] = left_edge._detect_crops_sync(image, [(0.0, 0.2, width, 0.2 + height)])
+    assert d.box_norm[0] == 0.0  # the frame's own edge cuts nothing
+    bottom_edge = _detector_for_frame("yolox_m", 640, 640, (0.25, 0.9375, 0.3125, 1.0), cls_id=15)
+    assert bottom_edge._detect_crops_sync(image, [inside]) == []
+    [d] = bottom_edge._detect_crops_sync(image, [(0.4, 1 - height, 0.4 + width, 1.0)])
+    assert d.box_norm[3] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(("variant", "size", "expected"), [
+    ("yolox_m", (1920, 1080), (640 / 1920, 640 / 1080)),
+    ("yolox_m", (960, 540), (540 / 960, 1.0)),  # 1.5x the detail of the whole-frame pass
+    ("yolox_m", (800, 450), None),  # too little gain for the extra inference
+    ("yolox_tiny", (960, 540), (416 / 960, 416 / 540)),
+])
+def test_crop_size_needs_more_detail_than_the_whole_frame_pass(variant, size, expected):
+    det = YoloxDetector(model_dir=Path("/nonexistent"), variant=variant, auto_download=False)
+    assert det.crop_size(_frame(*size)) == expected
+    assert det.crop_size(b"not a jpeg") is None
+
+
 # ---------------------------------------------------------------------------
 # Optional: real CLIP weights (set KEYSTONE_CLIP_TEST_DIR to a dir with tokenizer.json + onnx/)
 # ---------------------------------------------------------------------------
@@ -580,3 +809,42 @@ async def test_real_int8_stays_compatible_with_fp32():
     assert float(np.dot(t32, t8)) > 0.98
     await fp32.close()
     await int8.close()
+
+
+@pytest.mark.parametrize(("cls_id", "kind"), [
+    (14, "bird"), (15, "cat"), (16, "dog"), (17, "horse"), (18, "sheep"), (19, "cow"), (21, "bear"),
+])
+async def test_yolox_animal_subclass_survives_tracking(cls_id, kind):
+    from keystone_perception.onnx_adapters import YoloxOnnxDetector
+
+    detector = _detector_for_frame("yolox_tiny", 320, 180, (0.2, 0.2, 0.8, 0.8), cls_id)
+    frame = _frame(320, 180)
+    [raw] = await detector.detect(frame)
+    assert raw.object_type == "animal" and raw.vehicle_type is None
+    [[box]] = await YoloxOnnxDetector(detector).detect([frame])
+    assert box.label == "animal" and box.subclass == kind and box.track_id == 1
+
+
+async def test_cached_wildlife_prompts_keep_clip_text_unloaded(tmp_path, monkeypatch):
+    from keystone_perception.config import WildlifeConfig
+    from keystone_perception.wildlife import WildlifeClassifier
+
+    from keystone.perception_models import local_models
+
+    _seed_model_dir(tmp_path / "clip", "int8")
+    cache = tmp_path / "cache"
+    factories = local_models(tmp_path, cache_dir=cache)
+    first = factories["embedders"]["clip"]()
+    second = factories["embedders"]["clip"]()
+    assert factories["detectors"]["yolox"]().detector.cache_dir == second.model.cache_dir == cache
+    fake = _install_fakes(monkeypatch)
+    config = WildlifeConfig(cache_dir=cache)
+    await WildlifeClassifier(first, config=config).warm()
+    assert first.model.text_model_loaded
+    await first.model.close()
+    fake.loads.clear()
+    await WildlifeClassifier(second, config=config).warm()
+    [vector] = await second.embed_image_crops(_jpeg(), [(0, 0, 1, 1)])
+    assert len(vector) == CLIP_DIM and not second.model.text_model_loaded
+    assert len(fake.loads) == 1 and fake.loads[0].startswith("vision_model")
+    await second.model.close()

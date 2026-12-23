@@ -8,7 +8,24 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its superseded run; main pushes always run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  home-assistant-app:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --pull -t keystone-ha-smoke home-assistant/keystone
+      - run: bash scripts/smoke-test-home-assistant-app.sh keystone-ha-smoke
+
   compose-setup:
     runs-on: ubuntu-latest
     steps:
@@ -42,6 +59,23 @@ jobs:
           test "$(jq -r '[.services[] | has("build")] | any' <<<"$compose_json")" = false
           build_json=$(docker compose -f docker-compose.yml -f docker-compose.build.yml config --format json)
           test "$(jq -r '[.services[] | has("build")] | all' <<<"$build_json")" = true
+          intel_json=$(KEYSTONE_RENDER_GID=109 KEYSTONE_IMAGE_TAG=edge KEYSTONE_ACCEL_FFMPEG_HWACCEL=none \
+            docker compose -f docker-compose.yml -f docker-compose.intel.yml config --format json)
+          jq -e --arg gid "$gid" '
+            .services.keystone as $ks |
+            $ks.image == "ghcr.io/seearms/keystone:edge-intel" and
+            ($ks.group_add | sort) == ([$gid, "109"] | sort) and
+            ($ks.devices == ["/dev/dri:/dev/dri"] or
+              ($ks.devices | map([.source, .target])) == [["/dev/dri", "/dev/dri"]]) and
+            $ks.environment.KEYSTONE_ACCEL_FFMPEG_HWACCEL == "none" and
+            .services.postgres.image == "ghcr.io/seearms/keystone-postgres:edge"
+          ' <<<"$intel_json"
+          openvino_cpu_json=$(KEYSTONE_IMAGE_TAG=edge \
+            docker compose -f docker-compose.yml -f docker-compose.openvino-cpu.yml config --format json)
+          jq -e '
+            .services.keystone as $ks |
+            $ks.image == "ghcr.io/seearms/keystone:edge-intel" and ($ks | has("devices") | not)
+          ' <<<"$openvino_cpu_json"
 
           echo '# Operator settings survive a rerun' >> config.yaml
           original=$(sha256sum .env config.yaml)
@@ -130,6 +164,7 @@ jobs:
 
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -138,12 +173,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+
+      # Static FFmpeg from PyPI's CDN. apt pulled ~80 packages from a mirror that sometimes took 10+ minutes.
+      - name: Install FFmpeg
+        run: &install-ffmpeg |
+          python -m pip install imageio-ffmpeg==0.8.1
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/ffmpeg" -hide_banner -version
 
       - name: Install dependencies
         run: |
@@ -151,10 +192,43 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: ruff check src tests
+        run: ruff check src tests packages/keystone-perception
 
       - name: Run pytest
         run: pytest -v
+
+  # keystone-perception on its own, without the onnx extra: the core must not need ONNX Runtime.
+  perception-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/keystone-perception
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - name: Check that ONNX Runtime is not installed
+        run: python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('onnxruntime') is not None)"
+      - run: ruff check .
+      - run: pytest -v
+
+  macos-test:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install FFmpeg
+        run: *install-ffmpeg
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]"
+      - run: ruff check src tests packages/keystone-perception
+      - run: pytest -v
 
   dashboard:
     runs-on: ubuntu-latest

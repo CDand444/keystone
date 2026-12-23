@@ -1,6 +1,6 @@
 """Speech-to-text for UniFi Protect's native ``speechToText`` AI task (featureFlag ``supportTts``).
 
-Two backends, selected by ``stt.backend``:
+Backends, selected by ``stt.backend``:
 
 * ``onnx`` (default): OpenAI Whisper (MIT) run locally with the onnxruntime + numpy + tokenizers
   dependencies Keystone already has. Encoder / merged-decoder ONNX exports come from the
@@ -8,6 +8,7 @@ Two backends, selected by ``stt.backend``:
   SHA-256 on download. Log-mel features, timestamp-constrained greedy decoding, language
   detection, and no-speech gating are implemented here in numpy (no torch / transformers).
   Prefer fp16 or fp32 encoder graphs for OpenVINO GPU. The merged decoder runs on CPU.
+* ``openvino``: local Whisper via OpenVINO GenAI on an Intel GPU, with Silero speech detection.
 * ``openai``: any OpenAI-compatible ``POST /v1/audio/transcriptions`` server (OpenAI,
   speaches / faster-whisper-server, whisper.cpp server, LocalAI, ...) for users with a GPU box.
 
@@ -41,9 +42,18 @@ from typing import Any, Protocol
 
 import aiohttp
 import numpy as np
+from keystone_perception.vlm import CameraNotAllowedError
 
 from .config import AccelerationConfig, SttConfig
-from .ort_runtime import CPU_EP, OPENVINO_EP, create_onnx_session
+from .ort_runtime import (
+    CPU_EP,
+    OPENVINO_EP,
+    create_onnx_session,
+    normalize_accel_provider,
+    openvino_targets_gpu,
+    probe_openvino_devices,
+    session_provider_label,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -173,7 +183,7 @@ WHISPER_MODELS: dict[str, WhisperModelSpec] = {
 }
 DEFAULT_WHISPER_MODEL = "whisper-base"
 WHISPER_QUANTIZATIONS = {"int8": "_int8", "fp32": "", "fp16": "_fp16", "q4": "_q4"}
-STT_BACKENDS = ("onnx", "openai")
+STT_BACKENDS = ("onnx", "openai", "openvino")
 
 
 def normalize_stt_model(value: str) -> str:
@@ -249,16 +259,24 @@ def clean_segments(
     return out
 
 
+def export_start_ms(headers: Mapping[str, str]) -> int | None:
+    """Wall-clock time of an export's first sample, as Protect reports it in the response headers.
+
+    Protect starts an export at the nearest sample it can decode from, not at the requested
+    ``start``, so clip-relative positions must be anchored here rather than to the request.
+    """
+    for key in ("x-timestamp", "x-start-timestamp"):
+        value = headers.get(key, "")
+        if re.fullmatch(r"[1-9][0-9]{0,15}", value):
+            return int(value)
+    return None
+
+
 def event_stt_segments(
     raw: list[SttSegment], audio_ms: int, headers: Mapping[str, str], *, start_ms: int, end_ms: int
 ) -> list[dict[str, Any]]:
     """Anchor clip-relative cues to the export clock and intersect them with the event."""
-    origin = start_ms
-    for key in ("x-timestamp", "x-start-timestamp"):
-        value = headers.get(key, "")
-        if re.fullmatch(r"[1-9][0-9]{0,15}", value):
-            origin = int(value)
-            break
+    origin = export_start_ms(headers) or start_ms
     if origin <= 0:
         raise ValueError("Missing audio export start timestamp")
     cues = []
@@ -489,13 +507,17 @@ def _activity_threshold(rms: np.ndarray) -> float:
     return SILENCE_RMS
 
 
+def _highpass_audio(audio: np.ndarray) -> np.ndarray:
+    centered = audio - np.float32(audio.mean(dtype=np.float64))
+    delta = np.diff(centered, prepend=centered[:1])
+    return np.convolve(delta, _HP_DECAY, mode="full")[: audio.size]
+
+
 def _prepare_audio_with_threshold(audio: np.ndarray) -> tuple[np.ndarray, int, float]:
     """Remove DC/rumble, trim quiet ends above ambient noise floor, and return offset + gate."""
     if not audio.size:
         return audio, 0, SILENCE_RMS
-    centered = audio - np.float32(audio.mean(dtype=np.float64))
-    delta = np.diff(centered, prepend=centered[:1])
-    filtered = np.convolve(delta, _HP_DECAY, mode="full")[: audio.size]
+    filtered = _highpass_audio(audio)
     rms = _frame_rms(filtered)
     threshold = _activity_threshold(rms)
     active = np.flatnonzero(rms >= threshold)
@@ -512,6 +534,42 @@ def _prepare_audio(audio: np.ndarray) -> tuple[np.ndarray, int]:
     return trimmed, start
 
 
+def _voiced_windows(audio: np.ndarray, window_seconds: float) -> list[tuple[int, int]]:
+    """Find quiet cuts and return padded voiced ranges in the original clip."""
+    if not audio.size:
+        return []
+    rms = _frame_rms(_highpass_audio(audio))
+    active = np.flatnonzero(rms >= _activity_threshold(rms))
+    if not active.size:
+        return []
+
+    pad = math.ceil(_TRIM_PAD / _RMS_FRAME)
+    start = max(0, int(active[0]) - pad)
+    end = min(rms.size, int(active[-1]) + 1 + pad)
+    one_second = SAMPLE_RATE // _RMS_FRAME
+    window = round(window_seconds * one_second)
+    ranges = []
+    while start < end:
+        cut = end
+        nominal = start + window
+        if nominal <= end - one_second:
+            lo = max(start + one_second, nominal - one_second)
+            hi = min(end - one_second, nominal + one_second)
+            nearby = rms[lo : hi + 1]
+            quietest = np.flatnonzero(nearby == nearby.min()) + lo
+            cut = int(quietest[np.abs(quietest - nominal).argmin()])
+        first, after_last = np.searchsorted(active, [start, cut])
+        if first < after_last:
+            voiced_start = int(active[first]) * _RMS_FRAME
+            voiced_end = (int(active[after_last - 1]) + 1) * _RMS_FRAME
+            ranges.append((
+                max(start * _RMS_FRAME, voiced_start - _TRIM_PAD),
+                min(audio.size, cut * _RMS_FRAME, voiced_end + _TRIM_PAD),
+            ))
+        start = cut
+    return ranges
+
+
 def _normalize_window(window: np.ndarray) -> np.ndarray:
     # Limit gain on quiet camera noise and keep isolated transients below full scale.
     rms = max(SILENCE_RMS, float(np.sqrt(np.mean(window ** 2))))
@@ -526,7 +584,7 @@ def _hallucinated_text(text: str, uncertain: bool) -> bool:
     if not words or phrase in {"thanks for watching", "thank you for watching"}:
         return True
     # Both are common at doors too. Keep confident, standalone thanks and farewells.
-    if uncertain and phrase in {"thank you", "bye"}:
+    if uncertain and phrase in {"thank you", "thank you very much", "bye"}:
         return True
     # A whole segment stuck repeating the same word or short phrase.
     return any(
@@ -538,6 +596,17 @@ def _hallucinated_text(text: str, uncertain: bool) -> bool:
 def _compression_ratio(text: str) -> float:
     raw = text.encode("utf-8")
     return len(raw) / max(1, len(zlib.compress(raw)))
+
+
+def _is_repetitive_window(
+    segments: list[SttSegment], uncertain: bool, *, check_compression: bool = True
+) -> bool:
+    text_all = " ".join(s.text.strip() for s in segments if s.text.strip())
+    if not text_all:
+        return False
+    if check_compression and _compression_ratio(text_all) > COMPRESSION_RATIO_THRESHOLD:
+        return True
+    return len(segments) > 1 and _hallucinated_text(text_all, uncertain)
 
 
 def _log_softmax(x: np.ndarray) -> np.ndarray:
@@ -555,7 +624,7 @@ class Transcriber(Protocol):
     name: str
 
     async def prepare(self) -> None: ...
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]: ...
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]: ...
     def status(self) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
@@ -567,7 +636,7 @@ def _download_pinned(url: str, dest: Path, expected_sha256: str | None) -> None:
 
 
 class WhisperOnnxTranscriber:
-    """Local Whisper (encoder + merged KV-cache decoder) on onnxruntime (CPU or OpenVINO encoder)."""
+    """Local Whisper with an optional accelerated encoder and a CPU KV-cache decoder."""
 
     name = "onnx"
 
@@ -589,13 +658,19 @@ class WhisperOnnxTranscriber:
         self._ready = False
         self._prepare_lock = asyncio.Lock()
         self._run_lock = threading.Lock()
-        self.encoder_provider: str = "unloaded"
-        self.decoder_provider: str = "unloaded"
         self.decoder_quantization: str | None = None
         self.last_error: str | None = None
         self.transcriptions = 0
         self.last_elapsed_ms = 0
         self.total_elapsed_ms = 0
+
+    @property
+    def encoder_provider(self) -> str:
+        return session_provider_label(self._encoder) if self._encoder is not None else "unloaded"
+
+    @property
+    def decoder_provider(self) -> str:
+        return session_provider_label(self._decoder) if self._decoder is not None else "unloaded"
 
     # ---- files ---------------------------------------------------------------------------
     @property
@@ -616,14 +691,15 @@ class WhisperOnnxTranscriber:
         for rel in self.files:
             self._ensure_file(rel)
 
-    def _load_cpu_decoder(self, path: Path, threads: int) -> tuple[Any, str]:
-        return create_onnx_session(
+    def _load_cpu_decoder(self, path: Path, threads: int) -> Any:
+        session, _ = create_onnx_session(
             path,
             threads=threads,
             acceleration=self.acceleration,
             allow_openvino=False,
             label=f"stt:{self.model}:decoder",
         )
+        return session
 
     def _load_sync(self) -> None:
         self._ensure_files_sync()
@@ -631,20 +707,34 @@ class WhisperOnnxTranscriber:
 
         enc_path, dec_path = (self.model_dir / f for f in whisper_model_files(self.quantization))
         threads = max(1, int(self.config.threads))
-        # Static-shape encoder may use OpenVINO with automatic CPU fallback; merged KV-cache
-        # decoder has dynamic past-length axes and stays on CPUExecutionProvider.
-        self._encoder, self.encoder_provider = create_onnx_session(
+        enabled = getattr(self.acceleration, "enabled", True)
+        provider_mode = normalize_accel_provider(getattr(self.acceleration, "provider", "auto"))
+        if enabled and self.config.cuda_encoder and (
+            self.quantization != "fp32"
+            or provider_mode != "cuda"
+        ):
+            LOG.warning(
+                "stt.cuda_encoder requires stt.quantization=fp32 and acceleration.provider=cuda"
+            )
+        self._encoder, _ = create_onnx_session(
             enc_path,
             threads=threads,
             acceleration=self.acceleration,
             allow_openvino=True,
+            allow_cuda=self.config.cuda_encoder and self.quantization == "fp32",
             label=f"stt:{self.model}:encoder",
         )
-        if self.quantization == "int8" and self.encoder_provider == CPU_EP:
+        if (
+            enabled
+            and provider_mode in {"auto", "openvino"}
+            and self.quantization == "int8"
+            and self.encoder_provider == CPU_EP
+        ):
             import onnxruntime as ort
 
-            mode = self.acceleration.provider if self.acceleration else "auto"
-            if mode != "cpu" and OPENVINO_EP in ort.get_available_providers():
+            devices = probe_openvino_devices() if OPENVINO_EP in ort.get_available_providers() else ()
+            # Without a GPU, the encoder runs on CPU whatever its quantization (#235).
+            if devices is None or any(openvino_targets_gpu(device_id) for device_id, _ in devices):
                 LOG.warning(
                     "Whisper %s int8 encoder is running on CPU. OpenVINO GPU can reject "
                     "dynamic integer graphs during session initialization. For GPU inference "
@@ -652,7 +742,7 @@ class WhisperOnnxTranscriber:
                     self.model,
                 )
         try:
-            self._decoder, self.decoder_provider = self._load_cpu_decoder(dec_path, threads)
+            self._decoder = self._load_cpu_decoder(dec_path, threads)
             self.decoder_quantization = self.quantization
         except Exception as exc:
             # Some fp16 exports return an outer-scope value directly from an If branch.
@@ -664,7 +754,7 @@ class WhisperOnnxTranscriber:
                 self.model, exc,
             )
             _, rel = whisper_model_files("fp32")
-            self._decoder, self.decoder_provider = self._load_cpu_decoder(self._ensure_file(rel), threads)
+            self._decoder = self._load_cpu_decoder(self._ensure_file(rel), threads)
             self.decoder_quantization = "fp32"
         self._tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         gen = json.loads((self.model_dir / "generation_config.json").read_text(encoding="utf-8"))
@@ -755,12 +845,12 @@ class WhisperOnnxTranscriber:
         self._encoder = None
         self._decoder = None
         self._ready = False
-        self.encoder_provider = "unloaded"
-        self.decoder_provider = "unloaded"
         self.decoder_quantization = None
 
     # ---- inference -----------------------------------------------------------------------
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]:
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for speech-to-text")
         if not self._ready:
             await self.prepare()
         started = time.monotonic()
@@ -799,13 +889,9 @@ class WhisperOnnxTranscriber:
                 )
                 uncertain = no_speech_prob > NO_SPEECH_THRESHOLD or avg_logprob < LOGPROB_THRESHOLD
                 window_segments = [s for s in window_segments if not _hallucinated_text(s.text, uncertain)]
-                text_all = " ".join(s.text for s in window_segments)
-                skip = no_speech_prob > NO_SPEECH_THRESHOLD and avg_logprob < LOGPROB_THRESHOLD
-                if text_all and (
-                    _compression_ratio(text_all) > COMPRESSION_RATIO_THRESHOLD
-                    or (len(window_segments) > 1 and _hallucinated_text(text_all, uncertain))
-                ):
-                    skip = True  # repetition loop / hallucination
+                skip = (
+                    no_speech_prob > NO_SPEECH_THRESHOLD and avg_logprob < LOGPROB_THRESHOLD
+                ) or _is_repetitive_window(window_segments, uncertain)
                 if not skip:
                     segments.extend(window_segments)
                 if (
@@ -992,13 +1078,14 @@ class WhisperOnnxTranscriber:
 
 
 class OpenAICompatibleTranscriber:
-    """POST /v1/audio/transcriptions (verbose_json segments) to an OpenAI-compatible server."""
+    """Transcribe with native timestamps or approximate ones derived from voiced windows."""
 
     name = "openai"
 
     def __init__(self, config: SttConfig) -> None:
         self.config = config
         self._session: aiohttp.ClientSession | None = None
+        self._window_slots = asyncio.Semaphore(4)
         self.last_error: str | None = None
         self.transcriptions = 0
         self.last_elapsed_ms = 0
@@ -1023,6 +1110,7 @@ class OpenAICompatibleTranscriber:
             "backend": self.name,
             "model": self.config.model,
             "baseUrl": self.config.base_url,
+            "windowSeconds": self.config.window_seconds,
             "ready": bool(self.config.base_url),
             "lastError": self.last_error,
             "transcriptions": self.transcriptions,
@@ -1037,69 +1125,240 @@ class OpenAICompatibleTranscriber:
             await self._session.close()
         self._session = None
 
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]:
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for speech-to-text")
         max_samples = int(max(1.0, float(self.config.max_audio_seconds)) * SAMPLE_RATE)
         audio = np.asarray(audio, dtype=np.float32)[:max_samples]
         if audio.size == 0:
             return []
+        started = time.monotonic()
+        try:
+            if self.config.window_seconds > 0:
+                segments = await self._transcribe_windows(audio)
+            else:
+                data = await self._request_transcription(audio, windowed=False)
+                segments = parse_openai_segments(data, audio.size / SAMPLE_RATE)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            raise
+        self.transcriptions += 1
+        self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
+        self.total_elapsed_ms += self.last_elapsed_ms
+        return segments
+
+    async def _transcribe_windows(self, audio: np.ndarray) -> list[SttSegment]:
+        async def transcribe_window(start: int, end: int) -> SttSegment | None:
+            async with self._window_slots:
+                data = await self._request_transcription(audio[start:end], windowed=True)
+            text = data.get("text") if isinstance(data, dict) else None
+            if (
+                not isinstance(text, str)
+                or _hallucinated_text(text, False)
+                or _compression_ratio(text) > COMPRESSION_RATIO_THRESHOLD
+            ):
+                return None
+            return SttSegment(round(start * 1000 / SAMPLE_RATE), round(end * 1000 / SAMPLE_RATE), text)
+
+        tasks = [
+            asyncio.create_task(transcribe_window(start, end))
+            for start, end in _voiced_windows(audio, self.config.window_seconds)
+        ]
+        try:
+            results = await asyncio.gather(*tasks)
+        except (Exception, asyncio.CancelledError):
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return [segment for segment in results if segment is not None]
+
+    async def _request_transcription(self, audio: np.ndarray, *, windowed: bool) -> Any:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=float(self.config.timeout_seconds))
             )
         form = aiohttp.FormData()
         form.add_field("file", audio_to_wav_bytes(audio), filename="audio.wav", content_type="audio/wav")
-        form.add_field("model", self.config.model or "whisper-1")
-        form.add_field("response_format", "verbose_json")
-        form.add_field("timestamp_granularities[]", "segment")
+        model = self.config.model or "whisper-1"
+        form.add_field("model", model)
+        form.add_field("response_format", "json" if windowed else "verbose_json")
+        if not windowed:
+            form.add_field("timestamp_granularities[]", "segment")
         language = (self.config.language or "").strip().lower()
         if language and language != "auto":
-            form.add_field("language", language)
+            # OpenAI's gpt-transcribe takes a list of language hints; other models reject that field.
+            field = "languages[]" if model.lower().startswith("gpt-transcribe") else "language"
+            form.add_field(field, language)
         headers = {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else {}
-        started = time.monotonic()
-        try:
-            async with self._session.post(self.endpoint, data=form, headers=headers) as resp:
-                text = await resp.text()
-                if resp.status != 200:
-                    raise RuntimeError(f"STT server HTTP {resp.status}: {text[:200]}")
-            data = json.loads(text)
-        except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            raise
+        async with self._session.post(self.endpoint, data=form, headers=headers) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                error = f"STT server HTTP {resp.status}: {text[:200]}"
+                detail = text.lower()
+                if not windowed and resp.status == 400 and (
+                    model.lower().startswith("gpt-")
+                    or "response_format" in detail
+                    or "timestamp" in detail
+                ):
+                    error += "; GPT transcription models return no timestamps: set stt.window_seconds (e.g. 5)"
+                raise RuntimeError(error)
+        data = json.loads(text)
+        # Cleared per request: a clip with no voiced windows sends none, so it keeps the last error.
         self.last_error = None
-        self.transcriptions += 1
-        self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
-        self.total_elapsed_ms += self.last_elapsed_ms
-        return parse_openai_segments(data, audio.size / SAMPLE_RATE)
+        return data
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _openai_seek_windows(
+    entries: list[tuple[SttSegment, bool, bool, float | None]], window_ms: int
+) -> list[list[tuple[SttSegment, bool, bool]]] | None:
+    """Group segments by Whisper's ``seek`` offset when all entries carry a bounded seek."""
+    if not entries or any(seek is None for _, _, _, seek in entries):
+        return None
+    by_seek: dict[float, list[tuple[SttSegment, bool, bool]]] = {}
+    for item, uncertain, has_ratio, seek in entries:
+        assert seek is not None
+        by_seek.setdefault(seek, []).append((item, uncertain, has_ratio))
+    windows = list(by_seek.values())
+    for win in windows:
+        starts = [item.start_ms for item, _, _ in win]
+        if max(starts) - min(starts) > window_ms:
+            return None
+    return windows
+
+
+def _filter_openai_entries(
+    entries: list[tuple[SttSegment, bool, bool, float | None]], window_ms: int
+) -> list[SttSegment]:
+    windows = _openai_seek_windows(entries, window_ms)
+    if windows is None:
+        # Without Whisper's seek metadata, actual decoding windows can cross fixed 30 s boundaries.
+        # Strip contiguous periodic repetition loops within any 30 s span first, then apply the
+        # per-window compression check on 30 s chunks anchored at each chunk's first segment.
+        ordered = sorted(
+            ((item, uncertain, has_ratio) for item, uncertain, has_ratio, _ in entries),
+            key=lambda entry: (entry[0].start_ms, entry[0].end_ms),
+        )
+        texts = [item.text.strip() for item, _, _ in ordered]
+        cleaned: list[tuple[SttSegment, bool, bool]] = []
+        i = 0
+        while i < len(ordered):
+            start_ms = ordered[i][0].start_ms
+            end = i + 1
+            while end < len(ordered) and ordered[end][0].start_ms - start_ms < window_ms:
+                end += 1
+            dropped_until: int | None = None
+            for j in range(end, i + 1, -1):
+                text_all = " ".join(t for t in texts[i:j] if t)
+                if text_all and _hallucinated_text(
+                    text_all, any(flag for _, flag, _ in ordered[i:j])
+                ):
+                    dropped_until = j
+                    break
+            if dropped_until is not None:
+                i = dropped_until
+            else:
+                cleaned.append(ordered[i])
+                i += 1
+        windows = []
+        win_start: int | None = None
+        for entry in cleaned:
+            if win_start is None or entry[0].start_ms - win_start >= window_ms:
+                windows.append([])
+                win_start = entry[0].start_ms
+            windows[-1].append(entry)
+
+    out: list[SttSegment] = []
+    for win in windows:
+        win_segs = [item for item, _, _ in win]
+        win_uncertain = any(flag for _, flag, _ in win)
+        has_server_ratio = all(has_ratio for _, _, has_ratio in win)
+        if not _is_repetitive_window(
+            win_segs, win_uncertain, check_compression=not has_server_ratio
+        ):
+            out.extend(win_segs)
+    return out
 
 
 def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
     if not isinstance(data, dict):
         return []
-    out: list[SttSegment] = []
-    for seg in data.get("segments") or []:
-        if not isinstance(seg, dict):
-            continue
-        try:
-            start = float(seg.get("start", 0.0))
-            end = float(seg.get("end", start))
-        except (TypeError, ValueError):
-            continue
-        if float(seg.get("no_speech_prob") or 0.0) > NO_SPEECH_THRESHOLD and float(
-            seg.get("avg_logprob") or 0.0
-        ) < LOGPROB_THRESHOLD:
-            continue
-        out.append(SttSegment(int(round(start * 1000)), int(round(end * 1000)), str(seg.get("text") or "")))
-    if not out and isinstance(data.get("text"), str) and data["text"].strip():
-        out.append(SttSegment(0, int(round(duration_s * 1000)), data["text"]))
-    return out
+    raw_segments = data.get("segments")
+    if isinstance(raw_segments, list) and raw_segments:
+        window_ms = CHUNK_SECONDS * 1000
+        duration_ms = int(round(duration_s * 1000)) if duration_s > 0 else 0
+        entries: list[tuple[SttSegment, bool, bool, float | None]] = []
+        for seg in raw_segments:
+            if not isinstance(seg, dict):
+                continue
+            start = _optional_float(seg.get("start", 0.0))
+            end = _optional_float(seg.get("end", start))
+            if start is None or end is None:
+                continue
+            start_ms = int(round(start * 1000))
+            end_ms = int(round(end * 1000))
+            # Out-of-clip segments (start >= clip duration) are always discarded downstream by
+            # clean_segments; drop them here so phantom trailing copies cannot poison valid cues.
+            if duration_ms > 0 and start_ms >= duration_ms:
+                continue
+            text = str(seg.get("text") or "")
+            no_speech = _optional_float(seg.get("no_speech_prob")) or 0.0
+            avg_logprob = _optional_float(seg.get("avg_logprob"))
+            comp_ratio = _optional_float(seg.get("compression_ratio"))
+            if no_speech > NO_SPEECH_THRESHOLD and (
+                avg_logprob is not None and avg_logprob < LOGPROB_THRESHOLD
+            ):
+                continue
+            # Phantom overrun: OpenAI-compatible Whisper servers emit an unterminated 30 s window
+            # (end >> duration_s) when hallucinating phrases like "Thank you." on non-speech clips.
+            overrun = duration_s > 0 and end > duration_s + 2.0
+            uncertain = (
+                no_speech > NO_SPEECH_THRESHOLD
+                or (avg_logprob is not None and avg_logprob < LOGPROB_THRESHOLD)
+                or overrun
+            )
+            if comp_ratio is not None and comp_ratio > COMPRESSION_RATIO_THRESHOLD:
+                continue
+            if _hallucinated_text(text, uncertain):
+                continue
+            seek = _optional_float(seg.get("seek"))
+            entries.append(
+                (SttSegment(start_ms, end_ms, text), uncertain, comp_ratio is not None, seek)
+            )
+        return _filter_openai_entries(entries, window_ms)
+    if isinstance(data.get("text"), str) and data["text"].strip():
+        text = data["text"]
+        within_single_window = duration_s <= CHUNK_SECONDS
+        if not _hallucinated_text(text, False) and (
+            not within_single_window or _compression_ratio(text) <= COMPRESSION_RATIO_THRESHOLD
+        ):
+            return [SttSegment(0, int(round(duration_s * 1000)), text)]
+    return []
 
 
 def create_transcriber(
-    config: SttConfig, *, acceleration: AccelerationConfig | None = None
+    config: SttConfig,
+    *,
+    acceleration: AccelerationConfig | None = None,
+    vad_model_dir: str = "models/silero-vad",
 ) -> Transcriber:
     backend = (config.backend or "onnx").strip().lower()
     if backend == "onnx":
         return WhisperOnnxTranscriber(config, acceleration=acceleration)
     if backend == "openai":
         return OpenAICompatibleTranscriber(config)
+    if backend == "openvino":
+        from .stt_openvino import OpenVinoWhisperTranscriber
+
+        return OpenVinoWhisperTranscriber(config, acceleration, vad_model_dir=Path(vad_model_dir))
     raise ValueError(f"stt.backend must be one of {STT_BACKENDS} (got {config.backend!r})")

@@ -5,8 +5,19 @@ from __future__ import annotations
 from importlib import resources
 from typing import Any
 
-from .taxonomy import CARRIER_SEARCH_WORDS, OBJECT_FILTER_WORDS, singular_candidates
-from .text_utils import tokenize_words
+from keystone_perception.taxonomy import (
+    CARRIER_SEARCH_WORDS,
+    OBJECT_FILTER_WORDS,
+    singular_candidates,
+)
+from keystone_perception.text_utils import tokenize_words
+from PIL import ImageColor
+
+# These attributes hold one label each. Mining them word by word turns a value
+# like "not a Ford" or "kein Ford" into a confident ford tag.
+_ATOMIC_ATTRIBUTE_KEYS = frozenset(
+    {"vehicle_make", "vehicle_type", "vehicle_color", "carrier"}
+)
 
 # Minimal spelling/canonical normalizations — EVERY target tag MUST exist in Protect's ram_tags.txt.
 _CANONICAL_NORMALIZATIONS: dict[str, list[str]] = {
@@ -33,6 +44,8 @@ _CANONICAL_NORMALIZATIONS: dict[str, list[str]] = {
     "hatchback": ["car", "vehicle"],
     "minivan": ["van", "vehicle"],
     "tesla": ["tesla", "car", "vehicle"],
+    "mercedes": ["benz"],
+    "mercedes benz": ["benz"],
     "man": ["man", "person"],
     "woman": ["woman", "person"],
     "child": ["child", "person"],
@@ -97,20 +110,39 @@ class RamTagVocabulary:
             self.tags = frozenset(t.strip().lower() for t in tags if t.strip())
         self.max_ngram = max((len(t.split()) for t in self.tags), default=1)
         self.max_ngram = min(self.max_ngram, 4)
+        # Protect labels visual objects in multiple colors (e.g. "black glove").
+        self.colorable_labels = frozenset(
+            noun for color, _, noun in (tag.partition(" ") for tag in self.tags)
+            if noun and color in ImageColor.colormap
+        )
 
-    def resolve_single(self, raw: str) -> list[str]:
-        """Map one candidate tag/phrase to 0..N canonical Protect ramTag names."""
+    def recognizes_label(self, label: str) -> bool:
+        """Match a complete normalized label or known alias, without mining individual words."""
+        return (
+            label in self.tags or label.replace("-", " ") in self.tags
+            or any(tag in self.tags for tag in _CANONICAL_NORMALIZATIONS.get(label, ()))
+        )
+
+    def _exact_matches(self, phrase: str) -> list[str]:
+        found: list[str] = []
+        if phrase in self.tags:
+            found.append(phrase)
+        for syn in _CANONICAL_NORMALIZATIONS.get(phrase, []):
+            if syn in self.tags and syn not in found:
+                found.append(syn)
+        return found
+
+    def resolve_single(self, raw: str, *, whole_label: bool = False) -> list[str]:
+        """Map one candidate tag/phrase to 0..N canonical Protect ramTag names.
+
+        With whole_label, only the complete label (or its singular) counts.
+        The word mining below stays for free-form tags and non-atomic attributes.
+        """
         cleaned = " ".join(tokenize_words(raw))
         if not cleaned or cleaned in _STOPWORDS:
             return []
 
-        found: list[str] = []
-        if cleaned in self.tags:
-            found.append(cleaned)
-        for syn in _CANONICAL_NORMALIZATIONS.get(cleaned, []):
-            if syn in self.tags and syn not in found:
-                found.append(syn)
-        if found:
+        if found := self._exact_matches(cleaned):
             return found
 
         for variant in singular_candidates(cleaned):
@@ -118,6 +150,18 @@ class RamTagVocabulary:
                 found.append(variant)
         if found:
             return found
+
+        if whole_label:
+            joined = cleaned.replace(" ", "")
+            if joined in self.tags:
+                return [joined]
+            tokens = cleaned.split()
+            # Two non-stopword tag tokens can name one label, as in "navy blue" or "light grey".
+            if len(tokens) == 2 and all(tok not in _STOPWORDS for tok in tokens):
+                pair = [self._exact_matches(tok) for tok in tokens]
+                if all(pair):
+                    return list(dict.fromkeys(tag for tags in pair for tag in tags))
+            return []
 
         tokens = cleaned.split()
         if len(tokens) > 1:
@@ -148,12 +192,14 @@ class RamTagVocabulary:
         description: str = "",
         object_class: str | None = None,
         max_tags: int = 20,
+        exclude_tags: tuple[str, ...] = (),
+        mine_description: bool = True,
     ) -> list[dict[str, Any]]:
         """Build Protect-compatible ``[{tag, confScore}, ...]`` list validated against ramTags."""
         scored: dict[str, float] = {}
 
         def add(tag: str, score: float) -> None:
-            if tag in self.tags:
+            if tag in self.tags and tag not in exclude_tags:
                 prev = scored.get(tag, 0.0)
                 if score > prev:
                     scored[tag] = round(score, 4)
@@ -163,14 +209,15 @@ class RamTagVocabulary:
                 add(resolved, 0.99)
 
         if isinstance(attributes, dict):
-            for val in attributes.values():
+            for key, val in attributes.items():
+                whole_label = key in _ATOMIC_ATTRIBUTE_KEYS
                 if isinstance(val, str) and val.strip():
-                    for resolved in self.resolve_single(val):
+                    for resolved in self.resolve_single(val, whole_label=whole_label):
                         add(resolved, 0.96)
                 elif isinstance(val, list):
                     for item in val:
                         if isinstance(item, str) and item.strip():
-                            for resolved in self.resolve_single(item):
+                            for resolved in self.resolve_single(item, whole_label=whole_label):
                                 add(resolved, 0.94)
 
         for raw_tag in candidate_tags or []:
@@ -178,7 +225,7 @@ class RamTagVocabulary:
                 for resolved in self.resolve_single(raw_tag):
                     add(resolved, 0.92)
 
-        if description:
+        if mine_description and description:
             tokens = tokenize_words(description)
             max_n = min(self.max_ngram, len(tokens))
             for n in range(max_n, 1, -1):

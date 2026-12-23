@@ -5,6 +5,7 @@ import {
   Captions,
   ChevronRight,
   Network,
+  PawPrint,
   RectangleHorizontal,
   ScanFace,
   ScanSearch,
@@ -47,6 +48,10 @@ export const SERVICE_META: Record<ServiceId, { icon: LucideIcon; blurb: string }
   faces: {
     icon: ScanFace,
     blurb: "Detects faces in event frames and matches them against your local gallery.",
+  },
+  animals: {
+    icon: PawPrint,
+    blurb: "Auto ID counts assigned identities across stored detections. Confirmed counts matches verified in review.",
   },
   lpr: {
     icon: RectangleHorizontal,
@@ -110,6 +115,24 @@ function ErrorNote({ error, label, expanded }: { error: string; label?: string; 
         </p>
       )}
       {clipped && <p className="mt-1 text-[11.5px] font-medium underline-offset-2 group-hover:underline">View full error</p>}
+    </div>
+  )
+}
+
+function NoticeNote({ notice, label, expanded }: { notice: string; label?: string; expanded: boolean }) {
+  const [previewRef, clipped] = useIsClamped<HTMLParagraphElement>(!expanded)
+  return (
+    <div className="rounded-md bg-warning-soft px-2.5 py-2 text-warning">
+      <p className="mb-1 min-w-0 truncate text-[11.5px] font-medium" title={label}>
+        {label ?? "Notice"}
+      </p>
+      <p
+        ref={previewRef}
+        className={cn("text-[12px] leading-relaxed [overflow-wrap:anywhere]", !expanded && "line-clamp-3")}
+      >
+        {notice}
+      </p>
+      {clipped && <p className="mt-1 text-[11.5px] font-medium underline-offset-2 group-hover:underline">View full note</p>}
     </div>
   )
 }
@@ -203,6 +226,7 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
           Disabled. Enable with <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11.5px]">{s.disabledHint}</code>
         </p>
       )}
+      {s.notice && <NoticeNote notice={s.notice} label={s.noticeLabel} expanded={expanded} />}
       {s.error && <ErrorNote error={s.error} label={s.errorLabel} expanded={expanded} />}
     </>
   )
@@ -210,13 +234,14 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
 
 function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
   const Icon = SERVICE_META[s.id].icon
-  return (
+  const card = (
     <button
       type="button"
       onClick={onOpen}
       className={cn(
         "group flex h-full flex-col gap-3 rounded-lg border bg-card p-4 text-left transition-colors hover:border-border-strong focus-visible:ring-3 focus-visible:ring-ring/40 focus-visible:outline-none",
         s.tone === "error" && "border-danger/40 hover:border-danger/60",
+        s.tone === "warn" && s.notice && "border-warning/40 hover:border-warning/60",
       )}
     >
       <div className="flex items-start justify-between gap-2">
@@ -240,6 +265,15 @@ function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
         Details <ChevronRight className="size-3 transition-transform group-hover:translate-x-0.5" />
       </span>
     </button>
+  )
+  if (!s.manageAnimals) return card
+  return (
+    <div className="relative grid min-w-0">
+      {card}
+      <a href="#animals" className="absolute right-4 bottom-4 flex items-center gap-1 text-xs font-medium text-primary hover:underline">
+        Manage animals <ChevronRight className="size-3" />
+      </a>
+    </div>
   )
 }
 

@@ -24,6 +24,20 @@ from cryptography.x509.oid import NameOID
 LOG = logging.getLogger(__name__)
 
 
+class PeerCertificateError(OSError):
+    """A network or TLS failure while fetching a peer certificate."""
+
+
+class PeerCertificateTimeoutError(PeerCertificateError, TimeoutError):
+    """A timeout while fetching a peer certificate."""
+
+
+def format_endpoint(host: str, port: int) -> str:
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{host}:{port}"
+
+
 def normalize_fingerprint(fp: str) -> str:
     cleaned = fp.replace(":", "").replace(" ", "").strip().lower()
     if len(cleaned) != 64 or any(c not in "0123456789abcdef" for c in cleaned):
@@ -35,12 +49,30 @@ def cert_fingerprint_sha256(der_bytes: bytes) -> str:
     return hashlib.sha256(der_bytes).hexdigest()
 
 
+def _cert_matches_mac(cert_path: Path, mac: str) -> bool:
+    try:
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        cns = [attr.value for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    except (OSError, ValueError) as exc:
+        LOG.warning("Could not read existing device certificate %s (%s); regenerating", cert_path, exc)
+        return False
+    expected = mac.upper()
+    if cns != [expected]:
+        LOG.warning(
+            "Existing device certificate CN %r does not match MAC %s; regenerating",
+            cns,
+            expected,
+        )
+        return False
+    return True
+
+
 def ensure_device_certificate(state_dir: Path, mac: str, advertise_ip: str) -> tuple[Path, Path]:
     """Generate (or reuse) a self-signed RSA-2048 device cert + private key."""
     state_dir.mkdir(parents=True, exist_ok=True)
     cert_path = state_dir / "device.crt"
     key_path = state_dir / "device.key"
-    if cert_path.is_file() and key_path.is_file():
+    if cert_path.is_file() and key_path.is_file() and _cert_matches_mac(cert_path, mac):
         return cert_path, key_path
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -91,15 +123,26 @@ def build_server_ssl_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
 
 def fetch_peer_certificate_der(host: str, port: int, *, timeout: float = 10.0) -> bytes:
     """Connect over TLS without HTTP requests and return the peer leaf DER bytes."""
+    endpoint = format_endpoint(host, port)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    with socket.create_connection((host, port), timeout=timeout) as raw_sock:
-        with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
-            der = tls_sock.getpeercert(binary_form=True)
-            if not der:
-                raise OSError(f"Peer {host}:{port} presented no TLS certificate")
-            return der
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+                der = tls_sock.getpeercert(binary_form=True)
+                if not der:
+                    raise PeerCertificateError(f"Peer {endpoint} presented no TLS certificate")
+                return der
+    except TimeoutError as exc:
+        raise PeerCertificateTimeoutError(
+            f"Timed out fetching TLS certificate from {endpoint} ({exc})"
+        ) from exc
+    except PeerCertificateError:
+        raise
+    except OSError as exc:
+        raise PeerCertificateError(f"Could not fetch TLS certificate from {endpoint}: {exc}") from exc
 
 
 def load_or_pin_fingerprint(

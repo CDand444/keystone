@@ -4,13 +4,25 @@
 
 export type Dict = Record<string, unknown>
 
+export interface ProtectAiSettings {
+  ram?: boolean
+  stt?: boolean
+  faceRecognition?: boolean
+  lpr?: boolean
+  faceEnhance?: boolean
+  aiSummary?: boolean
+}
+
 export interface ControlStatus {
+  enabled?: boolean
   adopted?: boolean
   connected?: boolean
   connections?: number
   lastError?: string | null
   consoleName?: string
   protectVersion?: string
+  protectAiSettings?: ProtectAiSettings
+  protectFaceRecognitionUpdatedAtMs?: number | null
   commands?: Record<string, number>
 }
 
@@ -19,6 +31,14 @@ export interface SearchStatus {
   lastError?: string | null
   queriesServed?: number
   imageQueriesServed?: number
+}
+
+export interface SearchDbStatus {
+  monitored?: boolean
+  state?: "not_monitored" | "waiting" | "connected" | "unreachable" | "not_saving" | "query_failed"
+  message?: string
+  lastSessionSecondsAgo?: number | null
+  lastWriteSecondsAgo?: number | null
 }
 
 export interface WorkerStatus {
@@ -45,12 +65,32 @@ export interface WorkerStatus {
 }
 
 export interface VisionStatus {
+  ready?: boolean
+  lastError?: string | null
   provider?: string
   model?: string
   baseUrl?: string
   maxFrames?: number
   frameLayout?: string
   layout?: string
+  protectAiSummary?: boolean
+  /** vision.provider openvino: the built-in caption model. */
+  local?: VisionLocalStatus
+}
+
+export interface VisionLocalStatus {
+  model?: string
+  label?: string
+  state?: string // idle | downloading | loading | ready | failed
+  device?: string | null
+  requestedDevice?: string
+  fallbackReason?: string | null
+  lastError?: string | null
+  loadSeconds?: number | null
+  sizeBytes?: number
+  downloadedBytes?: number
+  repo?: string
+  revision?: string
 }
 
 export interface EmbeddingsStatus {
@@ -65,7 +105,13 @@ export interface EmbeddingsStatus {
   [key: string]: unknown
 }
 
+export interface AccelerationFallback {
+  requestedProvider: string
+  reason: string
+}
+
 export interface AccelerationStatus {
+  enabled?: boolean
   label?: string
   active?: string
   backend?: string
@@ -73,8 +119,29 @@ export interface AccelerationStatus {
   executionProvider?: string
   device?: string
   openvinoDevice?: string
+  openvinoDevices?: { id: string; name: string }[]
   openvino?: boolean
+  cudaAvailable?: boolean
+  ffmpegHwaccel?: string
+  hardware?: {
+    renderNodes: {
+      path: string
+      accessible: boolean
+      gid: number
+      vendor: string | null
+      vendorId: string | null
+      deviceId: string | null
+    }[]
+    gpuDeviceFiles: string[]
+    videoDecode: { ready: boolean; backend: "vaapi" | "videotoolbox" | "software"; device: string | null }
+  }
+  fallbacks?: Record<string, AccelerationFallback>
+  diagnostics?: string[]
   precision?: string
+  coremlAvailable?: boolean
+  coremlComputeUnits?: string
+  coremlModelFormat?: string
+  coremlCacheDir?: string
   activeProviders?: Record<string, string>
   gpuWatchdog?: {
     restartOnLoss?: boolean
@@ -119,6 +186,7 @@ export interface LprStatus {
 export interface SttStatus {
   enabled?: boolean
   ready?: boolean
+  protectEnabled?: boolean
   model?: string
   quantization?: string
   completed?: number
@@ -164,6 +232,8 @@ export interface PairedCamera {
   height?: number
   fps?: number
   relayRunning?: boolean
+  avcIncompatible?: boolean
+  relayError?: string | null
   bytesSent?: number
   channels?: Record<string, ChannelInfo>
   enabledTypes?: string[]
@@ -175,12 +245,20 @@ export interface PairedCamera {
   enabledAudioTypes?: string[]
   smartDetectAudioTypes?: string[]
   framesAnalyzed?: number
+  /** Total sampled frames skipped to stay live since pairing. */
+  framesDropped?: number
+  analyzerStalled?: boolean
+  /** Longest time a frame waited to be decoded in the last five minutes. */
+  analyzerLagMs?: number
+  /** Sampled frames skipped to stay live in the last five minutes. */
+  analyzerDroppedRecent?: number
   eventsEmitted?: number
   audioEventsEmitted?: number
   facesDetected?: number
   platesRecognized?: number
   packagesDetected?: number
   vaapiActive?: boolean
+  hwaccelBackend?: "vaapi" | "videotoolbox" | null
 }
 
 export interface AiPortStatus {
@@ -209,6 +287,9 @@ export interface AiPortStatus {
 /** Run health of one ONNX model, keyed by session label (e.g. "face:scrfd_2.5g"). */
 export interface InferenceHealth {
   provider?: string
+  requestedProvider?: string
+  fellBack?: boolean
+  fallbackReason?: string | null
   runs?: number
   failures?: number
   consecutiveFailures?: number
@@ -219,6 +300,8 @@ export interface InferenceHealth {
 }
 
 export interface KeystoneStatus {
+  animalReview?: boolean
+  animalReid?: { enabled: boolean; running?: boolean; loadError?: string | null }
   app?: string
   version?: string
   mac?: string
@@ -228,6 +311,7 @@ export interface KeystoneStatus {
   acceleration?: AccelerationStatus
   control?: ControlStatus
   search?: SearchStatus
+  searchDb?: SearchDbStatus
   worker?: WorkerStatus
   vision?: VisionStatus
   embeddings?: EmbeddingsStatus
@@ -292,6 +376,7 @@ export interface FeedEvent {
   packageCount?: number
   indexedObjects?: number
   elapsedMs?: number
+  captionSkipped?: string
   thumbnail?: string
   backend?: string
   [key: string]: unknown

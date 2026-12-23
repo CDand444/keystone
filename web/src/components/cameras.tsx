@@ -151,6 +151,9 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                       <div className="min-w-0">
                         <p className="truncate font-medium">{cam.name}</p>
                         {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
+                        {cam.relayWarning && (
+                          <SoftBadge tone="warn" className="mt-0.5" title={cam.relayWarning}>H.264 required</SoftBadge>
+                        )}
                       </div>
                     </div>
                   </TableCell>
@@ -160,9 +163,9 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                         {cam.resolution}
                         {cam.fps ? <span className="text-muted-foreground"> · {cam.fps} fps</span> : null}
                       </span>
-                      {cam.vaapi && (
-                        <SoftBadge tone="info" title="Hardware video decode via VA-API">
-                          VA-API
+                      {cam.hwaccelLabel && (
+                        <SoftBadge tone="info" title={`Hardware video decode via ${cam.hwaccelLabel}`}>
+                          {cam.hwaccelLabel}
                         </SoftBadge>
                       )}
                     </div>

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import stat
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,14 +25,20 @@ from keystone.aiport_audio import (
     AUDIOSET_AIR_HORN,
     AUDIOSET_ALARM,
     AUDIOSET_AMBULANCE_SIREN,
+    AUDIOSET_ANIMAL,
     AUDIOSET_BABY_CRY,
     AUDIOSET_BARK,
     AUDIOSET_BEEP,
+    AUDIOSET_BIRD,
     AUDIOSET_BLENDER,
     AUDIOSET_BREAKING,
+    AUDIOSET_BREATHING,
     AUDIOSET_CAR_ALARM,
+    AUDIOSET_CHILD_SPEECH,
     AUDIOSET_CHINK_CLINK,
     AUDIOSET_CIVIL_SIREN,
+    AUDIOSET_CONVERSATION,
+    AUDIOSET_COO,
     AUDIOSET_COUGH,
     AUDIOSET_CUTLERY,
     AUDIOSET_DISHES,
@@ -38,11 +46,15 @@ from keystone.aiport_audio import (
     AUDIOSET_FIRE_ALARM,
     AUDIOSET_FIRE_ENGINE_SIREN,
     AUDIOSET_GLASS,
+    AUDIOSET_HOOT,
     AUDIOSET_LAUGHTER,
     AUDIOSET_MICROWAVE,
     AUDIOSET_MUSIC,
+    AUDIOSET_OWL,
+    AUDIOSET_PIGEON,
     AUDIOSET_POLICE_SIREN,
     AUDIOSET_SHATTER,
+    AUDIOSET_SHOUT,
     AUDIOSET_SINK,
     AUDIOSET_SIREN,
     AUDIOSET_SMASH_CRASH,
@@ -52,6 +64,9 @@ from keystone.aiport_audio import (
     AUDIOSET_VACUUM,
     AUDIOSET_VEHICLE_HORN,
     AUDIOSET_WATER_TAP,
+    AUDIOSET_WHISPERING,
+    AUDIOSET_WILD_ANIMALS,
+    AUDIOSET_WIND,
     CONTEXT_SAMPLES,
     FRAME_MS,
     SILERO_SILENCE_SKIP_FRAMES,
@@ -67,6 +82,7 @@ from keystone.aiport_audio import (
     SileroVadDetector,
     SileroVadStreamState,
     SpeechEventTracker,
+    TrailingAudioBuffer,
     YamnetAudioClassifier,
     YamnetStreamState,
     build_smart_audio_payload,
@@ -79,6 +95,7 @@ from keystone.aiport_audio import (
     pcm_s16le_to_float32,
     rms_to_dbfs,
     score_yamnet_alarms,
+    score_yamnet_speech,
 )
 from keystone.aiport_detector import Detection
 from keystone.aiport_flv import (
@@ -87,6 +104,7 @@ from keystone.aiport_flv import (
     _amf0_string,
     build_flv_tag,
     encode_amf0_object,
+    terminate_process,
 )
 from keystone.brand import env_var
 from keystone.config import Config, load_config
@@ -451,7 +469,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self, image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Detection]:
         return []
 
 
@@ -480,6 +500,25 @@ FAKE_FFMPEG = """
 import sys, time, struct, math
 url = sys.argv[sys.argv.index("-i") + 1]
 out = sys.stdout.buffer
+if "-tag:v" in sys.argv:
+    from keystone.aiport_flv import build_flv_tag
+    out.write(b"FLV" + bytes([1, 5, 0, 0, 0, 9, 0, 0, 0, 0]))
+    out.write(build_flv_tag(8, bytes.fromhex("af001190"), 0, extended=False))
+    for ts in range(0, 60000, 20):
+        out.write(build_flv_tag(9, bytes.fromhex("17010000000000000165"), ts, extended=False))
+        out.write(build_flv_tag(8, bytes.fromhex("af0142"), ts, extended=False))
+        out.flush()
+        time.sleep(0.02)
+    sys.exit(0)
+if url == "pipe:0":
+    source = sys.stdin.buffer
+    assert source.read(13) == b"FLV" + bytes([1, 4, 0, 0, 0, 9, 0, 0, 0, 0])
+    for expected in ("af001190", "af0142"):
+        tag_header = source.read(11)
+        assert tag_header[0] == 8
+        assert source.read(int.from_bytes(tag_header[1:4], "big")).hex() == expected
+        source.read(4)
+    url = "speech-hold"
 def write(seconds, amp):
     n = int(16000 * seconds)
     out.write(struct.pack("<%dh" % n, *[int(amp * 32767 * math.sin(i * 0.2)) for i in range(n)]))
@@ -498,10 +537,13 @@ elif "speech-eof" in url:
 class _FakeClassifier:
     """Deterministic YAMNet stand-in returning configured alarm scores per 0.975s window."""
 
-    def __init__(self, scores_fn: Any = None) -> None:
+    def __init__(self, scores_fn: Any = None, verify_fn: Any = None) -> None:
         self.prepared = 0
         self.calls = 0
+        self.verify_calls = 0
+        self.verify_windows: list[np.ndarray] = []
         self._scores_fn = scores_fn
+        self._verify_fn = verify_fn
 
     async def prepare(self) -> None:
         self.prepared += 1
@@ -521,6 +563,16 @@ class _FakeClassifier:
             out.append((scores, rms, trailing_ms))
         return out
 
+    async def verify_speech(
+        self, waveform: np.ndarray, *, threshold: float = 0.20
+    ) -> tuple[bool, float, str]:
+        self.verify_calls += 1
+        self.verify_windows.append(np.array(waveform, copy=True))
+        if self._verify_fn is not None:
+            return self._verify_fn(self.verify_calls, waveform, threshold)
+        peak = float(np.max(np.abs(waveform))) if len(waveform) else 0.0
+        return True, 0.90, f"peak={peak:.2f} top=Speech:0.90"
+
     def status(self) -> dict[str, Any]:
         return {"ready": self.prepared > 0, "windowsInferred": self.calls}
 
@@ -530,6 +582,7 @@ def _service(
     *,
     vad_enabled: bool = True,
     alarms_enabled: bool = True,
+    vad_yamnet_verify: bool = True,
     fake_vad: Any = None,
     fake_classifier: Any = None,
 ) -> AiPortService:
@@ -537,6 +590,7 @@ def _service(
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.enabled = True
     cfg.aiport.audio_vad_enabled = vad_enabled
+    cfg.aiport.audio_vad_yamnet_verify = vad_yamnet_verify
     cfg.aiport.audio_alarms_enabled = alarms_enabled
     script = tmp_path / "fake_ffmpeg.py"
     script.write_text(f"#!{sys.executable}\n{FAKE_FFMPEG}")
@@ -629,11 +683,12 @@ async def test_aiport_status_is_audio_event_ready(
 ):
     svc = _service(tmp_path, vad_enabled=vad_enabled, alarms_enabled=alarms_enabled)
     sent = _capture(svc)
-    svc._cameras[CAM] = PairedCameraState(device_id=CAM, stream_url="rtsp://x", audio=audio)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://x", audio=audio)
+    svc._cameras[CAM] = cam
     real_sleep = asyncio.sleep
     monkeypatch.setattr(aiport_mod.asyncio, "sleep", lambda _s: real_sleep(0))
     svc.connected = True
-    await svc._emit_camera_ready(CAM)
+    await svc._emit_camera_ready(cam)
     status = [p for fn, p in sent if fn == "EventAIPortStatus"]
     assert status and status[0]["isAudioEventReady"] is expected_ready
     flags = [p for fn, p in sent if fn == "EventFeatureFlagsUpdated"]
@@ -832,6 +887,8 @@ def test_config_defaults_and_env_overrides(tmp_path: Path, monkeypatch):
     assert (ap.audio_vad_min_speech_ms, ap.audio_vad_hangover_ms) == (600, 2000)
     assert ap.audio_vad_max_event_seconds == 90.0
     assert ap.audio_vad_min_dbfs == -45.0
+    assert ap.audio_vad_yamnet_verify is True
+    assert ap.audio_vad_yamnet_threshold == 0.20
     assert ap.audio_vad_model_dir == str(cfg.state_dir / "models" / "silero-vad")
 
     monkeypatch.setenv(env_var("STATE_DIR"), str(tmp_path / "s2"))
@@ -845,6 +902,8 @@ def test_config_defaults_and_env_overrides(tmp_path: Path, monkeypatch):
         "AIPORT_AUDIO_VAD_HANGOVER_MS": "1500",
         "AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS": "45",
         "AIPORT_AUDIO_VAD_MIN_DBFS": "-50.5",
+        "AIPORT_AUDIO_VAD_YAMNET_VERIFY": "false",
+        "AIPORT_AUDIO_VAD_YAMNET_THRESHOLD": "0.35",
     }
     for key, val in env.items():
         monkeypatch.setenv(env_var(key), val)
@@ -856,6 +915,8 @@ def test_config_defaults_and_env_overrides(tmp_path: Path, monkeypatch):
     assert (ap.audio_vad_min_speech_ms, ap.audio_vad_hangover_ms) == (400, 1500)
     assert ap.audio_vad_max_event_seconds == 45.0
     assert ap.audio_vad_min_dbfs == -50.5
+    assert ap.audio_vad_yamnet_verify is False
+    assert ap.audio_vad_yamnet_threshold == 0.35
 
 
 @pytest.mark.parametrize(
@@ -869,6 +930,8 @@ def test_config_defaults_and_env_overrides(tmp_path: Path, monkeypatch):
         ("audio_vad_max_event_seconds", 1.0),
         ("audio_vad_min_dbfs", -95.0),
         ("audio_vad_min_dbfs", 1.0),
+        ("audio_vad_yamnet_threshold", 0.01),
+        ("audio_vad_yamnet_threshold", 0.99),
     ],
 )
 def test_config_rejects_out_of_range_audio_vad(tmp_path: Path, field: str, value: Any):
@@ -1360,9 +1423,16 @@ class _TensorSpec:
 
 
 class _FakeYamnetSession:
-    def __init__(self, *, input_rank: int = 1, active_idx: int = AUDIOSET_BARK) -> None:
+    def __init__(
+        self,
+        *,
+        input_rank: int = 1,
+        active_idx: int = AUDIOSET_BARK,
+        fixed_score: float | None = None,
+    ) -> None:
         self.input_rank = input_rank
         self.active_idx = active_idx
+        self.fixed_score = fixed_score
         self.calls: list[tuple[Any, dict[str, np.ndarray]]] = []
 
     def get_inputs(self) -> list[_TensorSpec]:
@@ -1383,7 +1453,9 @@ class _FakeYamnetSession:
         assert wav.dtype == np.float32
         assert float(np.abs(wav).max()) <= 1.0
         scores = np.zeros((1, YAMNET_NUM_CLASSES), dtype=np.float32)
-        if float(np.sqrt(np.mean(wav**2))) > 0.05:
+        if self.fixed_score is not None:
+            scores[0, self.active_idx] = self.fixed_score
+        elif float(np.sqrt(np.mean(wav**2))) > 0.05:
             scores[0, self.active_idx] = 0.88
         return [scores]
 
@@ -1538,15 +1610,17 @@ async def test_lazy_loading_silero_only_vs_yamnet_only_vs_both_shared_ffmpeg(
     assert not svc_raw.audio_vad.ready and not svc_raw.audio_classifier.ready
     assert not svc_raw.audio_vad.model_dir.exists() and not svc_raw.audio_classifier.model_dir.exists()
 
-    # 2. Only alrmSpeak enabled -> loads Silero VAD, does NOT load YAMNet
+    # 2a. Only alrmSpeak enabled with YAMNet verify disabled -> loads Silero VAD, does NOT load YAMNet
     vad1, clf1 = _FakeVad(), _FakeClassifier()
-    svc1 = _service(tmp_path / "speak_only", fake_vad=vad1, fake_classifier=clf1)
+    svc1 = _service(
+        tmp_path / "speak_only", vad_yamnet_verify=False, fake_vad=vad1, fake_classifier=clf1
+    )
     sent1 = _capture(svc1)
     cam1 = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
     svc1._cameras[CAM] = cam1
     await svc1._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
     await _wait_for(lambda: len(_audio(sent1)) >= 2)
-    assert vad1.prepared >= 1 and clf1.prepared == 0
+    assert vad1.prepared >= 1 and clf1.prepared == 0 and clf1.verify_calls == 0
     st1 = svc1.status()
     assert st1["audioAlarmsEnabled"] is True
     assert st1["audioClassifier"]["ready"] is False
@@ -1554,6 +1628,18 @@ async def test_lazy_loading_silero_only_vs_yamnet_only_vs_both_shared_ffmpeg(
     assert st1["audioEventsByType"] == {"alrmSpeak": 1}
     assert st1["pairedCameras"][0]["audioEventsByType"] == {"alrmSpeak": 1}
     await svc1._stop_camera_pipelines(cam1)
+
+    # 2b. Only alrmSpeak enabled with default YAMNet verify -> lazily loads YAMNet on speech candidate
+    vad1b, clf1b = _FakeVad(), _FakeClassifier()
+    svc1b = _service(tmp_path / "speak_verify", fake_vad=vad1b, fake_classifier=clf1b)
+    sent1b = _capture(svc1b)
+    cam1b = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    svc1b._cameras[CAM] = cam1b
+    await svc1b._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
+    await _wait_for(lambda: len(_audio(sent1b)) >= 2)
+    assert vad1b.prepared >= 1 and clf1b.prepared == 1 and clf1b.verify_calls == 1
+    assert clf1b.calls == 0  # Streaming 8-alarm classifier loop did not run
+    await svc1b._stop_camera_pipelines(cam1b)
 
     # 3. Only alrmBark enabled -> loads YAMNet, does NOT load Silero VAD
     vad2, clf2 = _FakeVad(), _FakeClassifier()
@@ -1614,12 +1700,59 @@ async def test_lazy_loading_silero_only_vs_yamnet_only_vs_both_shared_ffmpeg(
 
 
 # --------------------------------------------------------------------------------------------
-# FLV relay resilient audio startup timeout & reconnect retry
+# FLV relay audio startup fallback and reconnect retry
 # --------------------------------------------------------------------------------------------
 
 
-async def test_flv_relay_audio_timeout_fallback_and_retry_on_reconnect(tmp_path: Path):
-    """Transient audio cold-boot stall falls back to video-only, then retries audio on reconnect."""
+@pytest.fixture
+def wait_for_fake_ffmpeg_startup(monkeypatch):
+    """Start the short header deadline once the fake has produced or withheld its header."""
+    spawn = asyncio.create_subprocess_exec
+
+    async def spawn_ready(*args, **kwargs):
+        proc = await spawn(*args, **kwargs)
+        try:
+            assert proc.stderr is not None
+            async with asyncio.timeout(10):
+                assert await proc.stderr.readline() == b"ready\n"
+        except BaseException:
+            await terminate_process(proc)
+            raise
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_ready)
+
+
+@pytest.mark.parametrize(
+    ("startup_error", "fallback_reason"),
+    [
+        pytest.param(None, "FLV header timed out", id="timeout"),
+        pytest.param(
+            "Error initializing output stream 0:1 --",
+            "FFmpeg could not initialize audio",
+            id="legacy-audio-eof",
+        ),
+        pytest.param(
+            "[aost#0:1/aac @ 0x123] [enc:aac @ 0x456] Error while opening encoder\n"
+            "[out#0/flv @ 0x789] Nothing was written into output file",
+            "FFmpeg could not initialize audio",
+            id="audio-eof-followed-by-muxer-error",
+        ),
+        pytest.param(
+            "[tcp @ 0x123] Connection refused\nError opening input files: Connection refused",
+            None,
+            id="input-eof",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("wait_for_fake_ffmpeg_startup")
+async def test_flv_relay_recovers_from_header_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    startup_error: str | None,
+    fallback_reason: str | None,
+):
+    """Audio startup failures fall back to video-only and input errors keep audio on."""
     assert DEFAULT_AUDIO_HEADER_TIMEOUT == 15.0
 
     avc_seq = bytes.fromhex("170000000001640028ffe100046764002801000468ee06e0")
@@ -1658,18 +1791,22 @@ async def test_flv_relay_audio_timeout_fallback_and_retry_on_reconnect(tmp_path:
                 "    hdr = bytes([t, (sz>>16)&255, (sz>>8)&255, sz&255, (ts>>16)&255, (ts>>8)&255, ts&255, (ts>>24)&255, 0, 0, 0])",
                 "    return hdr + payload + (11 + sz).to_bytes(4, 'big')",
                 "out = sys.stdout.buffer",
+                f"startup_error = {startup_error!r}",
                 "if attempt == 1 and has_audio:",
-                "    # Simulate Scrypted WebRTC cold boot where audio stalls past header timeout",
-                "    time.sleep(30)",
-                "    sys.exit(0)",
+                "    print('ready', file=sys.stderr, flush=True)",
+                "    if startup_error is None:",
+                "        time.sleep(30)",
+                "    else:",
+                "        print(startup_error, file=sys.stderr)",
+                "    sys.exit(1)",
                 "flags = 0x05 if has_audio else 0x01",
                 "out.write(bytes([0x46, 0x4c, 0x56, 0x01, flags, 0, 0, 0, 9, 0, 0, 0, 0]))",
                 "out.write(meta + avc + (aac if has_audio else b''))",
                 "out.flush()",
-                "frames = 4 if attempt == 2 else 60",
+                "print('ready', file=sys.stderr, flush=True)",
                 "ts = 0",
-                "for i in range(frames):",
-                "    out.write(tag(0x09, kf if i % 2 == 0 else pf, ts))",
+                "while has_audio or ts < 160:",
+                "    out.write(tag(0x09, kf if ts % 80 == 0 else pf, ts))",
                 "    if has_audio:",
                 "        out.write(tag(0x08, au, ts + 10))",
                 "    out.flush()",
@@ -1707,20 +1844,23 @@ async def test_flv_relay_audio_timeout_fallback_and_retry_on_reconnect(tmp_path:
         stream_name="COLDBOOT_0",
         channel="video1",
         include_audio=True,
-        audio_header_timeout=0.25,
+        audio_header_timeout=0.25 if startup_error is None else 5.0,
         audio_retry_cooldown=0.1,
     )
     try:
-        relay.start()
-        # Wait until attempt 3 connects WITH audio and delivers AAC sequence header
-        await _wait_for(lambda: any(aac_seq in buf for buf in received), timeout=10.0)
+        with caplog.at_level(logging.INFO, logger="keystone.aiport_flv"):
+            relay.start()
+            await _wait_for(lambda: any(aac_seq in buf for buf in received), timeout=10.0)
         lines = log_file.read_text().strip().splitlines()
-        # Attempt 1: audio (timed out); Attempt 2: video-only fallback; Attempt 3: retried audio!
-        assert lines[:3] == ["1:1", "2:0", "3:1"]
+        if fallback_reason is None:
+            assert lines[:2] == ["1:1", "2:1"]
+            assert any("Connection refused" in record.getMessage() for record in caplog.records)
+        else:
+            assert lines[:3] == ["1:1", "2:0", "3:1"]
+            assert any(fallback_reason in record.getMessage() for record in caplog.records)
+            assert any(avc_seq in buf and aac_seq not in buf for buf in received)
         assert relay.audio_active is True
-        assert relay._audio_timeout_strikes == 0
-        # Attempt 2 delivered video without AAC; Attempt 3 restored AAC!
-        assert any(avc_seq in buf and aac_seq not in buf for buf in received)
+        assert relay._audio_header_failures == 0
         assert any(avc_seq in buf and aac_seq in buf for buf in received)
     finally:
         await relay.stop()
@@ -1728,6 +1868,7 @@ async def test_flv_relay_audio_timeout_fallback_and_retry_on_reconnect(tmp_path:
         await server.wait_closed()
 
 
+@pytest.mark.usefixtures("wait_for_fake_ffmpeg_startup")
 async def test_flv_relay_skips_audio_retry_within_cooldown(tmp_path: Path):
     """While within audio_retry_cooldown, quick reconnects stay video-only instead of re-stalling."""
     avc_seq = bytes.fromhex("170000000001640028ffe100046764002801000468ee06e0")
@@ -1760,11 +1901,13 @@ async def test_flv_relay_skips_audio_retry_within_cooldown(tmp_path: Path):
                 "    return hdr + payload + (11 + sz).to_bytes(4, 'big')",
                 "out = sys.stdout.buffer",
                 "if has_audio:",
+                "    print('ready', file=sys.stderr, flush=True)",
                 "    time.sleep(30)",
                 "    sys.exit(0)",
                 "out.write(b'FLV\\x01\\x01\\x00\\x00\\x00\\x09\\x00\\x00\\x00\\x00')",
                 "out.write(meta + avc + tag(0x09, kf, 0))",
                 "out.flush()",
+                "print('ready', file=sys.stderr, flush=True)",
                 "if attempt >= 3:",
                 "    time.sleep(10)",
             ]
@@ -1802,7 +1945,7 @@ async def test_flv_relay_skips_audio_retry_within_cooldown(tmp_path: Path):
         lines = log_file.read_text().strip().splitlines()
         assert lines[:3] == ["1:1", "2:0", "3:0"]
         assert relay.audio_active is False
-        assert relay._audio_timeout_strikes == 1
+        assert relay._audio_header_failures == 1
     finally:
         await relay.stop()
         server.close()
@@ -2187,3 +2330,472 @@ async def test_emit_audio_event_logs_diagnostics_only_on_enter(
     assert len(msgs) == 2
     assert "(alrmGlassBreak=0.72 peak=0.45 top=Shatter:0.72,Glass:0.58)" in msgs[0]
     assert "peak=" not in msgs[1]
+
+
+async def test_retired_tracker_does_not_open_events_across_replacement(tmp_path: Path):
+    inference_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _GatedVad:
+        async def prepare(self) -> None:
+            return None
+
+        async def process(self, stream: Any, samples: Any) -> tuple[list[float], list[float]]:
+            inference_started.set()
+            await release.wait()
+            return [0.9], [1000.0]
+
+    svc = _service(
+        tmp_path, vad_enabled=True, alarms_enabled=False, fake_vad=_GatedVad()
+    )
+    _capture(svc)
+    cam = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://x/speech-eof", audio=True
+    )
+    cam.enabled_audio_types = {"alrmSpeak"}
+    tracker = svc._new_audio_tracker(cam)
+    # Put the retired tracker one qualifying frame away from opening event 2.
+    tracker.event_id = 1
+    state = tracker._states["alrmSpeak"]
+    state.active = False
+    state.candidate_ms = max(0, tracker.rules["alrmSpeak"].min_duration_ms - FRAME_MS)
+    state.candidate_active_ms = state.candidate_ms
+    state.candidate_gap = 0
+    state.candidate_peak_rms = 1000.0
+    state.cooldown_until = 0
+    cam.audio_tracker = tracker
+    svc._cameras[CAM] = cam
+
+    task = asyncio.create_task(svc._audio_vad_camera_loop(cam))
+    await asyncio.wait_for(inference_started.wait(), timeout=5)
+    # Seed the replacement while the old inference is still blocked.
+    svc._retiring_cameras[id(cam)] = cam
+    replacement = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://x/new", audio=True
+    )
+    replacement_tracker = svc._new_audio_tracker(replacement)
+    assert replacement_tracker.event_id == 1
+    svc._cameras[CAM] = replacement
+    release.set()
+    await asyncio.wait_for(task, timeout=5)
+
+    # The guard must keep the retired tracker from opening event 2.
+    assert tracker.event_id == 1
+    seed = replacement_tracker.event_id
+    for i in range(30):
+        replacement_tracker.update_speech(
+            1.0, 1000.0, wall_ms=i * 100, stream_ms=i * 100, mono_ms=i * 100
+        )
+        if replacement_tracker.event_id > seed:
+            break
+    assert replacement_tracker.event_id == 2
+
+
+async def test_retired_tracker_does_not_open_between_batch_results(tmp_path: Path):
+    inference_started = asyncio.Event()
+    release_inference = asyncio.Event()
+    first_emit_started = asyncio.Event()
+    release_emit = asyncio.Event()
+
+    class _GatedVad:
+        async def prepare(self) -> None:
+            return None
+
+        async def process(self, stream: Any, samples: Any) -> tuple[list[float], list[float]]:
+            inference_started.set()
+            await release_inference.wait()
+            return [0.0, 0.9], [1000.0, 1000.0]
+
+    svc = _service(
+        tmp_path, vad_enabled=True, alarms_enabled=False, fake_vad=_GatedVad()
+    )
+    sent: list[tuple[str, dict[str, Any]]] = []
+    emits = 0
+
+    async def gated_send(fn: str, payload: dict[str, Any] | None = None, **_kw: Any) -> int:
+        nonlocal emits
+        emits += 1
+        if fn == "EventSmartAudio" and emits == 1:
+            first_emit_started.set()
+            await release_emit.wait()
+        sent.append((fn, dict(payload or {})))
+        return len(sent)
+
+    svc._send_msg = gated_send  # type: ignore[method-assign]
+
+    cam = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://x/speech-eof", audio=True
+    )
+    cam.enabled_audio_types = {"alrmSpeak"}
+    tracker = svc._new_audio_tracker(cam)
+    tracker.event_id = 1
+    tracker.rules["alrmSpeak"] = replace(
+        tracker.rules["alrmSpeak"],
+        hangover_ms=0,
+        cooldown_ms=0,
+        min_duration_ms=0,
+    )
+    state = tracker._states["alrmSpeak"]
+    state.active = True
+    state.last_hit_mono = -1
+    state.start_mono = -1
+    state.peak_rms = 1000.0
+    state.cooldown_until = 0
+    cam.audio_tracker = tracker
+    svc._cameras[CAM] = cam
+
+    task = asyncio.create_task(svc._audio_vad_camera_loop(cam))
+    await asyncio.wait_for(inference_started.wait(), timeout=5)
+    release_inference.set()
+    await asyncio.wait_for(first_emit_started.wait(), timeout=5)
+
+    # Replace while the first result's leave is suspended in the emit.
+    svc._retiring_cameras[id(cam)] = cam
+    replacement = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://x/new", audio=True
+    )
+    replacement_tracker = svc._new_audio_tracker(replacement)
+    assert replacement_tracker.event_id == 1
+    svc._cameras[CAM] = replacement
+    release_emit.set()
+    await asyncio.wait_for(task, timeout=5)
+
+    # The second batch result must not open event 2 on the retired tracker.
+    assert tracker.event_id == 1
+    seed = replacement_tracker.event_id
+    for i in range(30):
+        replacement_tracker.update_speech(
+            1.0, 1000.0, wall_ms=i * 100, stream_ms=i * 100, mono_ms=i * 100
+        )
+        if replacement_tracker.event_id > seed:
+            break
+    assert replacement_tracker.event_id == 2
+
+
+# --------------------------------------------------------------------------------------------
+# Speech verification (YAMNet), active duty-cycle guard & trailing PCM buffer
+# --------------------------------------------------------------------------------------------
+
+
+def test_score_yamnet_speech_separates_human_speech_from_birds_and_animals():
+    # Genuine speech classes pass cleanly
+    for idx in (
+        AUDIOSET_SPEECH,
+        AUDIOSET_CHILD_SPEECH,
+        AUDIOSET_CONVERSATION,
+        AUDIOSET_SHOUT,
+        AUDIOSET_WHISPERING,
+    ):
+        assert score_yamnet_speech(_scores({idx: 0.62})) == pytest.approx(0.62)
+
+    # Pure bird / owl / dove / animal / wind classes stay well below threshold
+    bird = score_yamnet_speech(
+        _scores({AUDIOSET_BIRD: 0.98, AUDIOSET_PIGEON: 0.94, AUDIOSET_COO: 0.59, AUDIOSET_SPEECH: 0.02})
+    )
+    assert bird == 0.0
+    owl = score_yamnet_speech(
+        _scores({AUDIOSET_OWL: 0.73, AUDIOSET_HOOT: 0.26, AUDIOSET_ANIMAL: 0.39, AUDIOSET_SPEECH: 0.06})
+    )
+    assert owl == 0.0
+
+    # Moderate ambiguous speech dominated by bird/animal/wind/breathing is suppressed
+    ambiguous_bird = score_yamnet_speech(
+        _scores({AUDIOSET_SPEECH: 0.32, AUDIOSET_WILD_ANIMALS: 0.58, AUDIOSET_BIRD: 0.55})
+    )
+    assert ambiguous_bird == 0.0
+    ambiguous_wind = score_yamnet_speech(
+        _scores({AUDIOSET_SPEECH: 0.30, AUDIOSET_WIND: 0.55})
+    )
+    assert ambiguous_wind == 0.0
+    ambiguous_breath = score_yamnet_speech(
+        _scores({AUDIOSET_SPEECH: 0.28, AUDIOSET_BREATHING: 0.52})
+    )
+    assert ambiguous_breath == 0.0
+
+    # Strong human speech over simultaneous background bird chirps is NOT suppressed
+    speech_with_birds = score_yamnet_speech(
+        _scores({AUDIOSET_SPEECH: 0.65, AUDIOSET_BIRD: 0.80, AUDIOSET_ANIMAL: 0.75})
+    )
+    assert speech_with_birds == pytest.approx(0.65)
+
+    # Quiet distant human speech without dominant confounders passes
+    quiet_speech = score_yamnet_speech(_scores({AUDIOSET_SPEECH: 0.28, AUDIOSET_ANIMAL: 0.02}))
+    assert quiet_speech == pytest.approx(0.28)
+
+    with pytest.raises(ValueError, match="Expected 521"):
+        score_yamnet_speech(np.zeros(10, dtype=np.float32))
+
+
+def test_tracker_rejects_sparse_intermittent_blips_via_duty_cycle():
+    # Sparse 32 ms blips spaced 224 ms apart (within candidate_gap_ms=250) must never cheat
+    # min_speech_ms=600 via gap credit, even if they repeat indefinitely — and must not build
+    # up an unbounded deficit that delays genuine speech immediately afterward.
+    f = _Feeder(_tracker())
+    events: list[dict[str, Any]] = []
+    for _ in range(120):
+        events += f.feed(0.85, FRAME_MS)
+        events += f.feed(0.10, 7 * FRAME_MS)  # 224 ms gap <= 250 ms
+    assert events == [] and not f.tracker.active
+
+    # Uninterrupted speech right after 120 intermittent blips must enter within min_speech_ms (608 ms)
+    enter = f.feed(0.90, 19 * FRAME_MS)
+    assert [e["alrmSpeak"] for e in enter] == ["enter"]
+
+    # Natural speech with brief 64 ms stop-consonant dips (>= 50% voiced frames) still enters cleanly
+    f2 = _Feeder(_tracker())
+    ev2: list[dict[str, Any]] = []
+    for _ in range(5):
+        ev2 += f2.feed(0.90, 4 * FRAME_MS)  # 128 ms voiced
+        ev2 += f2.feed(0.35, 2 * FRAME_MS)  # 64 ms stop-consonant dip
+    assert [e["alrmSpeak"] for e in ev2] == ["enter"]
+
+    # Alternating 64 ms voiced / 64 ms quiet (>= 50% duty cycle at default 600 ms minimum)
+    # must not get stuck below min_duration_ms by trimming leading gaps.
+    f3 = _Feeder(_tracker())
+    ev3: list[dict[str, Any]] = []
+    for _ in range(10):
+        ev3 += f3.feed(0.90, 2 * FRAME_MS)  # 64 ms voiced
+        ev3 += f3.feed(0.10, 2 * FRAME_MS)  # 64 ms quiet
+    assert [e["alrmSpeak"] for e in ev3] == ["enter"]
+
+
+def test_tracker_deferred_speech_enter_confirm_and_reject():
+    tracker = AudioEventTracker(CAM, speak_min_speech_ms=128, heartbeat_interval_ms=60_000)
+    t = 10_000
+
+    # Feed 4 frames (128 ms) with defer_enter=True -> candidate ready, NOT active yet, event_id untouched
+    for _ in range(4):
+        t += FRAME_MS
+        assert (
+            tracker.update_speech(0.9, 0.2, wall_ms=t, stream_ms=t, mono_ms=t, defer_enter=True)
+            == []
+        )
+    assert tracker.speech_candidate_ready is True
+    assert not tracker.active and tracker.event_id == 0
+
+    # Rejecting clears candidate state cleanly without opening an event
+    tracker.reject_speech_enter()
+    assert tracker.speech_candidate_ready is False
+    assert not tracker.active and tracker.event_id == 0
+
+    # Next 4 frames become ready again; confirm_speech_enter commits with backdated timestamp
+    for _ in range(4):
+        t += FRAME_MS
+        assert (
+            tracker.update_speech(0.9, 0.2, wall_ms=t, stream_ms=t, mono_ms=t, defer_enter=True)
+            == []
+        )
+    assert tracker.speech_candidate_ready is True
+    payload = tracker.confirm_speech_enter(wall_ms=t, stream_ms=t, mono_ms=t)
+    assert payload is not None
+    _assert_full_9_key_payload(payload, {"alrmSpeak": "enter"}, should_close=False)
+    assert payload["eventId"] == 1
+    assert payload["clockMonotonic"] == t - 128
+    assert tracker.active and tracker.speech_candidate_ready is False
+
+    # Confirming again while active or after flush_leave safely returns None
+    assert tracker.confirm_speech_enter(wall_ms=t, stream_ms=t, mono_ms=t) is None
+    tracker.flush_leave(t + 100, t + 100, t + 100)
+    assert tracker.confirm_speech_enter(wall_ms=t + 100, stream_ms=t + 100, mono_ms=t + 100) is None
+
+
+def test_trailing_audio_buffer_exact_alignment_and_padding():
+    ring = TrailingAudioBuffer(window_samples=8, max_samples=10)
+    ring.append(np.arange(1, 6, dtype=np.float32))
+    # Shorter than window -> left-padded with zeros
+    assert ring.window_ending_before(0).tolist() == [0, 0, 0, 1, 2, 3, 4, 5]
+    ring.append(np.arange(6, 15, dtype=np.float32))
+    # Exact slice ending 3 samples before end of buffer (samples 4..11)
+    assert ring.window_ending_before(3).tolist() == [4, 5, 6, 7, 8, 9, 10, 11]
+    assert ring.window_ending_before(0).tolist() == [7, 8, 9, 10, 11, 12, 13, 14]
+    ring.trim()
+    assert len(ring.buf) == 10 and ring.buf.tolist() == list(range(5, 15))
+    ring.reset()
+    assert len(ring.buf) == 0
+
+
+async def test_yamnet_verify_speech_accepts_quiet_speech_and_rejects_bird(tmp_path: Path):
+    model_dir = tmp_path / "yamnet_verify"
+    sha = _write_yamnet_model(model_dir)
+
+    # Quiet -44 dB speech (below audio_alarms_min_dbfs=-42.0) MUST still be verified by YAMNet
+    quiet_speech_wav = np.full(YAMNET_WINDOW_SAMPLES, dbfs_to_rms(-44.0), dtype=np.float32)
+    clf_speech = YamnetAudioClassifier(
+        model_dir=model_dir,
+        auto_download=False,
+        min_dbfs=-42.0,
+        sha256=sha,
+        session_factory=lambda _p: _FakeYamnetSession(
+            active_idx=AUDIOSET_SPEECH, fixed_score=0.72
+        ),
+    )
+    await clf_speech.prepare()
+    ok, score, diag = await clf_speech.verify_speech(quiet_speech_wav, threshold=0.20)
+    assert ok is True and score == pytest.approx(0.72) and "Speech:0.72" in diag
+    assert clf_speech.status()["speechVerified"] == 1 and clf_speech.status()["speechRejected"] == 0
+
+    # Owl/bird audio is rejected and formatted with readable AudioSet labels
+    clf_bird = YamnetAudioClassifier(
+        model_dir=model_dir,
+        auto_download=False,
+        sha256=sha,
+        session_factory=lambda _p: _FakeYamnetSession(active_idx=AUDIOSET_OWL, fixed_score=0.73),
+    )
+    await clf_bird.prepare()
+    ok_b, score_b, diag_b = await clf_bird.verify_speech(
+        np.full(YAMNET_WINDOW_SAMPLES, 0.05, dtype=np.float32), threshold=0.20
+    )
+    assert ok_b is False and score_b == 0.0 and "Owl:0.73" in diag_b
+    assert clf_bird.status()["speechVerified"] == 0 and clf_bird.status()["speechRejected"] == 1
+
+
+async def test_aiport_loop_yamnet_rejects_bird_and_fails_open_when_unavailable(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    # 1. Bird audio: Silero VAD triggers candidate, YAMNet rejects -> zero EventSmartAudio sent
+    bird_clf = _FakeClassifier(
+        verify_fn=lambda _n, _wav, _thr: (False, 0.05, "peak=0.09 top=Owl:0.73,Hoot:0.26")
+    )
+    svc_bird = _service(tmp_path / "bird", fake_classifier=bird_clf)
+    sent_bird = _capture(svc_bird)
+    cam_bird = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    svc_bird._cameras[CAM] = cam_bird
+    with caplog.at_level(logging.DEBUG, logger="keystone.aiport"):
+        await svc_bird._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
+        await _wait_for(lambda: bird_clf.verify_calls >= 1)
+        await asyncio.sleep(0.05)
+    assert _audio(sent_bird) == []
+    assert any("rejected alrmSpeak candidate" in r.getMessage() for r in caplog.records)
+    assert all(len(w) == YAMNET_WINDOW_SAMPLES for w in bird_clf.verify_windows)
+    await svc_bird._stop_camera_pipelines(cam_bird)
+
+    # 2. YAMNet unavailable (prepare raises) -> fails open so Silero speech still emits
+    class _FailingClassifier(_FakeClassifier):
+        async def prepare(self) -> None:
+            self.prepared += 1
+            raise FileNotFoundError("yamnet.onnx missing")
+
+    fail_clf = _FailingClassifier()
+    svc_fail = _service(tmp_path / "fail_open", fake_classifier=fail_clf)
+    sent_fail = _capture(svc_fail)
+    cam_fail = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    svc_fail._cameras[CAM] = cam_fail
+    await svc_fail._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
+    await _wait_for(lambda: len(_audio(sent_fail)) >= 2)
+    assert [e["alrmSpeak"] for e in _audio(sent_fail)[:2]] == ["enter", "leave"]
+    assert fail_clf.prepared == 1  # backed off for 60s instead of hammering prepare
+    await svc_fail._stop_camera_pipelines(cam_fail)
+
+
+class _GatedVerifyClassifier(_FakeClassifier):
+    def __init__(self, started: asyncio.Event, release: asyncio.Event) -> None:
+        super().__init__()
+        self._started = started
+        self._release = release
+
+    async def verify_speech(
+        self, waveform: np.ndarray, *, threshold: float = 0.20
+    ) -> tuple[bool, float, str]:
+        self._started.set()
+        await self._release.wait()
+        return True, 0.95, "peak=0.50 top=Speech:0.95"
+
+
+async def test_retired_tracker_does_not_open_across_suspended_yamnet_verify(tmp_path: Path):
+    verify_started = asyncio.Event()
+    release_verify = asyncio.Event()
+    svc = _service(
+        tmp_path / "retire_verify",
+        fake_classifier=_GatedVerifyClassifier(verify_started, release_verify),
+    )
+    _capture(svc)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    cam.enabled_audio_types = {"alrmSpeak"}
+    tracker = svc._new_audio_tracker(cam)
+    tracker.event_id = 1
+    cam.audio_tracker = tracker
+    svc._cameras[CAM] = cam
+
+    task = asyncio.create_task(svc._audio_vad_camera_loop(cam))
+    await asyncio.wait_for(verify_started.wait(), timeout=5)
+    # Replace camera while verify_speech is suspended
+    svc._retiring_cameras[id(cam)] = cam
+    replacement = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/new", audio=True)
+    svc._cameras[CAM] = replacement
+    release_verify.set()
+    await asyncio.wait_for(task, timeout=5)
+    assert tracker.event_id == 1 and not tracker.active
+
+
+async def test_yamnet_verify_runtime_error_fails_open_without_restarting_decoder(tmp_path: Path):
+    def _boom(_n: int, _wav: np.ndarray, _thr: float):
+        raise RuntimeError("onnx runtime failure")
+
+    clf = _FakeClassifier(verify_fn=_boom)
+    svc = _service(tmp_path / "verify_err", fake_classifier=clf)
+    sent = _capture(svc)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    svc._cameras[CAM] = cam
+    await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
+    await _wait_for(lambda: len(_audio(sent)) >= 2)
+    assert [e["alrmSpeak"] for e in _audio(sent)[:2]] == ["enter", "leave"]
+    assert clf.verify_calls == 1
+    assert cam.audio_tracker is not None and not cam.audio_tracker.speech_candidate_ready
+    await svc._stop_camera_pipelines(cam)
+
+    # _flush_audio_leave also clears a pending (not-yet-active) candidate on teardown
+    tracker = svc._new_audio_tracker(cam)
+    cam.audio_tracker = tracker
+    t = 5000
+    for _ in range(20):
+        t += FRAME_MS
+        tracker.update_speech(0.95, 0.2, wall_ms=t, stream_ms=t, mono_ms=t, defer_enter=True)
+    assert tracker.speech_candidate_ready and not tracker.active
+    await svc._flush_audio_leave(cam)
+    assert not tracker.speech_candidate_ready
+
+
+async def test_disabling_speech_during_suspended_yamnet_verify_emits_no_speech_event(
+    tmp_path: Path,
+):
+    verify_started = asyncio.Event()
+    release_verify = asyncio.Event()
+    svc = _service(
+        tmp_path / "disable_during_verify",
+        fake_classifier=_GatedVerifyClassifier(verify_started, release_verify),
+    )
+    svc.config.aiport.audio_vad_min_speech_ms = 64  # short enough for remaining frames in one batch
+    sent = _capture(svc)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    svc._cameras[CAM] = cam
+    await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1, enableAlrmBark=1))
+    await asyncio.wait_for(verify_started.wait(), timeout=5)
+    # Disable speech while keeping alrmBark enabled so the shared audio decoder stays running
+    await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=0, enableAlrmBark=1))
+    release_verify.set()
+    await asyncio.sleep(0.1)
+    assert all(e.get("alrmSpeak") != "enter" for e in _audio(sent))
+    await svc._stop_camera_pipelines(cam)
+
+
+async def test_smart_audio_falls_back_to_direct_rtsp_when_relay_is_video_only(tmp_path: Path):
+    """When the shared relay fell back to -an, Smart Audio recovers via direct RTSP."""
+    svc = _service(tmp_path / "video_only_relay")
+    sent = _capture(svc)
+    relay = FlvStreamRelay(
+        ffmpeg_path=svc.config.ffmpeg_path,
+        device_id=CAM,
+        rtsp_url="rtsp://cam/speech-hold",
+        include_audio=True,
+    )
+    relay._use_audio = False  # Simulates prior _AudioHeaderError video-only fallback
+    cam = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://cam/speech-hold", audio=True, relay=relay
+    )
+    svc._cameras[CAM] = cam
+    try:
+        await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
+        await _wait_for(lambda: any(e.get("alrmSpeak") == "enter" for e in _audio(sent)))
+        assert not relay._local_subscribers
+    finally:
+        await svc._stop_camera_pipelines(cam)

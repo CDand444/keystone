@@ -1,12 +1,13 @@
-# Keystone and its Find Anything database in one container, for hosts such as Unraid
-# where Keystone gets its own LAN IP. Protect expects both at that address.
-FROM python:3.12-slim-trixie
+# Keystone and its Find Anything endpoint in one container, for hosts such as
+# Unraid where Keystone gets its own LAN IP. Protect expects both at that address.
+FROM python:3.12-slim-trixie AS runtime
 
 # The entrypoint creates the database cluster in /data, not the package at build time.
 RUN mkdir -p /etc/postgresql-common/createcluster.d \
     && echo "create_main_cluster = false" >/etc/postgresql-common/createcluster.d/keystone.conf \
     && apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
+        mesa-va-drivers \
         ca-certificates \
         libcap2-bin \
         openssl \
@@ -21,6 +22,8 @@ RUN mkdir -p /etc/postgresql-common/createcluster.d \
 WORKDIR /app
 COPY pyproject.toml LICENSE NOTICE README.md config.example.yaml ./
 COPY src/ ./src/
+COPY packages/keystone-perception/NOTICE ./packages/keystone-perception/
+COPY packages/keystone-perception/src/ ./packages/keystone-perception/src/
 COPY docker/init-protect-db.sql docker/aio-entrypoint.sh ./docker/
 
 RUN pip install --no-cache-dir ".[mqtt]"
@@ -36,3 +39,21 @@ VOLUME ["/data"]
 EXPOSE 443 5432 8080 8088 10001/udp
 
 ENTRYPOINT ["tini", "--", "/app/docker/aio-entrypoint.sh"]
+
+FROM runtime AS cuda
+# The CPU and GPU wheels install the same onnxruntime module.
+RUN --mount=type=bind,source=docker/cuda-requirements.txt,target=/tmp/cuda-requirements.txt \
+    --mount=type=cache,target=/root/.cache/pip \
+    pip uninstall -y onnxruntime \
+    && pip install --only-binary=:all: -r /tmp/cuda-requirements.txt \
+    && find /usr/local/lib/python*/site-packages/nvidia -type d -name lib > /etc/ld.so.conf.d/keystone-cuda.conf \
+    && ldconfig
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    NVIDIA_VISIBLE_DEVICES=all
+
+FROM runtime AS intel
+RUN --mount=type=bind,source=docker/install-intel.sh,target=/tmp/install-intel.sh \
+    sh /tmp/install-intel.sh
+
+# Keep the published multi-architecture image CPU-only.
+FROM runtime AS cpu

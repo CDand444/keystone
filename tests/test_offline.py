@@ -25,6 +25,7 @@ def test_offline_disables_every_runtime_download(tmp_path):
         cfg.aiport.audio_vad_auto_download,
         cfg.aiport.audio_alarms_auto_download,
         cfg.aiport.package_auto_download,
+        cfg.vision.auto_download,
     ):
         assert flag is False
 
@@ -40,6 +41,7 @@ def test_online_keeps_downloads(tmp_path):
     [
         "vision:\n  provider: openai\n",
         "vision:\n  provider: anthropic\n",
+        "vision:\n  provider: gemini\n  api_key: x\n",
         "vision:\n  base_url: http://8.8.8.8:11434\n",
         "vision:\n  provider: disabled\nnotifier:\n  webhook_url: https://1.1.1.1/hook\n",
         "vision:\n  provider: disabled\nnotifier:\n  mqtt_host: 9.9.9.9\n",

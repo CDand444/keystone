@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 import time
 import zlib
+from collections import Counter
 
 import pytest
 
@@ -13,7 +14,12 @@ from keystone.ram_tags import RamTagVocabulary
 from keystone.search import parse_time_window
 from keystone.ucp4 import UCP4Error, decode_message, encode_message, make_request, make_response
 from keystone.vlm import VisionClient, parse_vision_output
-from keystone.worker import extract_meta_regions, rewrite_export_to_mp4, select_vlm_timestamps
+from keystone.worker import (
+    extract_meta_regions,
+    resolve_caption_moments,
+    rewrite_export_to_mp4,
+    select_vlm_timestamps,
+)
 
 
 def test_ucp4_roundtrip():
@@ -79,8 +85,28 @@ def test_discovery_query_and_response():
     ver, cmd, plen = struct.unpack_from(">BBH", pkt)
     assert (ver, cmd) == (1, 0)
     assert len(pkt) == 4 + plen
-    # Verify sysid TLV (0x10) is little-endian 0xa5f0
-    assert b"\x10\x00\x02\xf0\xa5" in pkt
+
+    tlvs: dict[int, bytes] = {}
+    offset = 4
+    while offset < len(pkt):
+        kind, length = struct.unpack_from(">BH", pkt, offset)
+        offset += 3
+        tlvs[kind] = pkt[offset : offset + length]
+        offset += length
+
+    expected_mac_ip = bytes.fromhex(mac) + bytes([192, 0, 2, 10])
+    assert tlvs[0x02] == expected_mac_ip  # IPINFO
+    assert tlvs[0x2F] == expected_mac_ip  # PRIMARY_ADDRESS (Protect 7.4+)
+    assert tlvs[0x10] == b"\xf0\xa5"  # sysid 0xa5f0 little-endian
+    assert tlvs[0x17] == struct.pack(">I", 1)  # factory-default / unadopted
+
+    pkt_adopted = build_discovery_response(
+        {"mac": mac, "uptime": 42, "sysid": "0xa5f0", "type": "UP-AI-KEY", "version": "2.2.8"},
+        ip="192.0.2.10",
+        hostname="keystone",
+        adopted=True,
+    )
+    assert b"\x17\x00\x04\x00\x00\x00\x00" in pkt_adopted
 
 
 def test_ram_tags_red_tesla_mapping():
@@ -113,6 +139,29 @@ def test_ram_tags_red_tesla_mapping():
     assert RamTagVocabulary.infer_object_types("USPS package") == ["package"]
 
 
+def test_ram_tags_atomic_attributes_match_whole_labels_only():
+    vocab = RamTagVocabulary()
+
+    def tags_for(attributes):
+        mapped = vocab.map_event_tags(attributes=attributes, mine_description=False)
+        return {entry["tag"] for entry in mapped}
+
+    # Negated, hedged, stopword-padded, and non-English values are not whole labels.
+    for value in ("not a Ford", "maybe a Ford", "kein Ford", "pas une Ford", "night Ford"):
+        assert "ford" not in tags_for({"vehicle_make": value})
+
+    assert "ford" in tags_for({"vehicle_make": "Ford"})
+    assert "landrover" in tags_for({"vehicle_make": "Land Rover"})
+    assert "benz" in tags_for({"vehicle_make": "Mercedes-Benz"})
+    assert "truck" in tags_for({"vehicle_type": "pickup truck"})
+    assert {"cargo", "van", "vehicle"} <= tags_for({"vehicle_type": "cargo van"})
+    assert {"navy", "blue"} <= tags_for({"vehicle_color": "navy blue"})
+    assert {"light", "gray"} <= tags_for({"vehicle_color": "light grey"})
+
+    # Other attributes keep the word mining they had.
+    assert "hoodie" in tags_for({"clothing": "black hoodie, no hat"})
+
+
 def test_parse_vision_output_variants():
     res = parse_vision_output(
         '```json\n{"description": "Red Tesla Model Y entering driveway.", '
@@ -125,6 +174,21 @@ def test_parse_vision_output_variants():
 
     plain = parse_vision_output("A brown dog walking across the lawn.")
     assert plain.description == "A brown dog walking across the lawn."
+
+
+def test_parse_vision_output_drops_schema_placeholder_tag():
+    # Regression for issue #155: a model that echoes the prompt's own schema example
+    # (`"tags":["lowercase"]`) instead of a real answer must not get "lowercase" saved as a
+    # tag, nor used as the caption through the empty-description fallback.
+    res = parse_vision_output('{"description":"","tags":["lowercase"]}')
+    assert res.tags == []
+    assert res.description == "Motion detected in camera view."
+
+    # A real tag that happens to also be named "lowercase" is just as rare as the placeholder
+    # itself ever being a genuine answer, so it is dropped the same way; other real tags are not.
+    mixed = parse_vision_output('{"description":"","tags":["lowercase","dog"]}')
+    assert mixed.tags == ["dog"]
+    assert mixed.description == "dog"
 
 
 def test_meta_regions_and_mp4_rewrite():
@@ -145,6 +209,46 @@ def test_meta_regions_and_mp4_rewrite():
     assert "format=mp4" in rewritten
     assert "start=2000" in rewritten
     assert "end=6000" in rewritten
+
+
+def test_meta_regions_accept_decimal_tracker_ids_and_clip_boundary_rounding():
+    regions = extract_meta_regions([
+        {
+            "ts": 1000,
+            "roi": [
+                {"trackerId": "007", "coord": [-0.5, 20, 1000.5, 200]},
+                {"trackerID": 8, "coord": [999, 999, 1.5, 2]},
+            ],
+        },
+    ])
+    assert regions == [
+        (7, 1000, [0.0, 20.0, 1000.0, 200.0], None, 0.0),
+        (8, 1000, [999.0, 999.0, 1.0, 1.0], None, 0.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tracker", "coord"),
+    [
+        (True, [0, 0, 30, 40]),
+        ("3.5", [0, 0, 30, 40]),
+        (1, [True, 0, 30, 40]),
+        (1, [0, float("nan"), 30, 40]),
+        (1, [0, 0, float("inf"), 40]),
+        (1, [0, 0, 0, 40]),
+        (1, [0, 0, 30, -1]),
+        (1, [1001, 0, 30, 40]),
+        (1, [-1, 0, 0.5, 40]),
+        (1, [-2, 0, 100, 40]),
+        (1, [0, 0, 1002, 40]),
+    ],
+)
+def test_meta_regions_reject_invalid_trackers_and_boxes(tracker, coord):
+    malformed: Counter[str] = Counter()
+    assert not extract_meta_regions([
+        {"ts": 1000, "roi": {"trackerId": tracker, "coord": coord}},
+    ], malformed=malformed)
+    assert malformed == {"tracker_or_coord": 1}
 
 
 def test_time_window_parsing():
@@ -186,6 +290,44 @@ def test_select_vlm_timestamps_motion_brackets():
 
     # Single-frame mode stays 1 frame
     assert select_vlm_timestamps([4760], 0, 12527, 1) == [4760]
+
+
+@pytest.mark.parametrize(
+    ("detections", "max_frames", "expected"),
+    [
+        # Active frames stay tight even in a much longer clip.
+        ([(1000, "vehicle", 0.8), (4000, "vehicle", 0.9)], 3, [1000, 2500, 4000]),
+        ([(1000, "vehicle", 0.8), (6000, "vehicle", 0.9)], 3, [1000, 6000]),
+        # Sample both sides of a later phase without filling the idle gap.
+        ([(0, "vehicle", 0.9), (7290, "vehicle", 0.8), (25_607, "person", 0.7),
+          (29_599, "person", 0.9)], 3, [0, 25_607, 29_599]),
+        ([(1000, "animal", 0.8), (2000, "animal", 0.9), (25_000, "animal", 0.6),
+          (27_000, "animal", 0.7)], 3, [1000, 25_000, 27_000]),
+        # Cover a distinct class even when the first and last timestamps have the same class.
+        ([(1000, "animal", 0.9), (9000, "person", 0.5), (17_000, "animal", 0.9)], 3, [1000, 9000, 17_000]),
+        ([(1000, "animal", 0.9), (9000, "person", 0.5), (17_000, "animal", 0.9)], 2, [1000, 9000]),
+        # Ignore out-of-event detections and duplicate timestamps. Keep the single-frame anchor.
+        ([(1000, "person", 0.8), (1000, "vehicle", 0.8), (1900, "vehicle", 0.9),
+          (-100, "animal", 1.0), (35_000, "person", 1.0)], 3, [1000, 1450, 1900]),
+        ([(1000, "animal", 0.9), (25_000, "person", 0.9)], 1, [3000]),
+    ],
+)
+def test_vlm_selection_uses_active_detection_timestamps(detections, max_frames, expected):
+    assert select_vlm_timestamps(
+        [3000], 0, 30_000, max_frames, bracket_ms=2000,
+        detections=list(reversed(detections)), window=(0, 15_000),
+    ) == expected
+
+
+@pytest.mark.parametrize(("window_ms", "expected"), [(15_000, (2200, 17_200)), (6000, (0, 6000))])
+def test_resolve_caption_window_fits_detections_when_possible(window_ms, expected):
+    detections = [(4000, "vehicle", 0.9), (17_000, "person", 0.8), (35_000, "animal", 1.0)]
+    moments, window = resolve_caption_moments(
+        [3000], [(ts, conf) for ts, _, conf in detections], 0, 30_000, window_ms,
+    )
+    assert moments == [3000]
+    assert window == expected
+    assert select_vlm_timestamps(moments, 0, 30_000, 3, detections=detections, window=window) == [4000, 17_000]
 
 
 async def test_vision_describe_multiframe_prompt(monkeypatch):
@@ -273,6 +415,41 @@ def test_review_hardening_ucp4_config_cli_control(tmp_path):
     assert _filter_attributes_for_object(attrs, "vehicle") == {"vehicle_color": "red", "vehicle_make": "Tesla"}
 
 
+def test_caption_object_types_normalizes_yaml_and_env(tmp_path, monkeypatch):
+    from keystone.config import load_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        'vision:\n  caption_object_types: [" Person ", VEHICLE, "", person, " Package "]\n',
+        encoding="utf-8",
+    )
+    assert load_config(use_env=False).vision.caption_object_types == []
+    assert load_config(config_file, use_env=False).vision.caption_object_types == ["person", "vehicle", "package"]
+
+    monkeypatch.setenv("KEYSTONE_VISION_CAPTION_OBJECT_TYPES", " Animal,, PERSON,animal, ")
+    assert load_config(config_file).vision.caption_object_types == ["animal", "person"]
+
+    config_file.write_text('vision:\n  caption_object_types: " Vehicle, package, vehicle "\n', encoding="utf-8")
+    assert load_config(config_file, use_env=False).vision.caption_object_types == ["vehicle", "package"]
+
+    monkeypatch.setenv("KEYSTONE_VISION_CAPTION_OBJECT_TYPES", "person, bogus")
+    with pytest.raises(ValueError, match=r"vision\.caption_object_types.*bogus.*person, vehicle, animal, package"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("value", "invalid"),
+    [("[person, bogus]", "bogus"), ("[person, 42]", "42"), ("true", "True")],
+)
+def test_caption_object_types_rejects_invalid_yaml(tmp_path, value, invalid):
+    from keystone.config import load_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(f"vision:\n  caption_object_types: {value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"vision\.caption_object_types.*{invalid}.*person, vehicle, animal, package"):
+        load_config(config_file, use_env=False)
+
+
 def test_camera_hints_and_cross_camera_clip_context(tmp_path):
     from keystone.config import CameraContextConfig, Config, load_config
     from keystone.control import DeviceStateStore
@@ -323,6 +500,7 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         end_ms=110_000,
         description="White Tesla sedan exiting through the gate.",
         queries=[("vehicle", tesla_vec)],
+        attributes={"vehicle_color": "white", "vehicle_make": "Tesla", "vehicle_type": "sedan"},
     )
 
     # Same camera never self-references, only gets its own camera layout hint
@@ -338,7 +516,8 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         camera_id="cam_yard", start_ms=125_000, end_ms=135_000, queries=[("vehicle", similar_vec)]
     )
     assert "Camera layout: House on left, uphill exit at top." in other_cam_hint
-    assert 'Related sighting on Driveway Gate (25s earlier): "White Tesla sedan exiting through the gate."' in other_cam_hint
+    assert "Related sighting on Driveway Gate (25s earlier): vehicle (vehicle color=white, vehicle make=tesla, vehicle type=sedan)" in other_cam_hint
+    assert "exiting through the gate" not in other_cam_hint
 
     # Different object class (person vs vehicle) is rejected even with high vector similarity
     person_hint = worker._build_context_hint(
@@ -374,6 +553,7 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         description="Man in dark shirt and shorts arrives at front door.",
         queries=[("person", [0.0, 0.0, 0.72, 0.69])],
         tags=["man", "person", "dark", "shirt"],
+        attributes={"clothing": "black shirt, gray shorts"},
     )
     worker._record_sightings(
         camera_id="cam_front_yard",
@@ -397,9 +577,11 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         end_ms=340_000,
         queries=[("person", person_vec)],
     )
-    assert "Man in dark shirt and shorts arrives at front door." in kitchen_hint
-    assert "White Tesla" not in kitchen_hint
-    assert "No people or vehicles" not in kitchen_hint
+    assert "Related sighting on cam_doorbell" in kitchen_hint
+    assert ": person (clothing=black shirt, gray shorts)" in kitchen_hint
+    assert "arrives at front door" not in kitchen_hint
+    assert "cam_front_yard" not in kitchen_hint
+    assert "cam_hall" not in kitchen_hint
 
 
 async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
@@ -408,7 +590,7 @@ async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
     from keystone.config import Config
     from keystone.control import DeviceStateStore
     from keystone.notifier import EventNotifier
-    from keystone.worker import WorkerService, resolve_caption_moments
+    from keystone.worker import WorkerService
 
     # Short 11.7s AI Port clip: Protect keyMoment landed at leave tail (+9s), real person at +5s
     moments, window = resolve_caption_moments(
@@ -420,6 +602,7 @@ async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
     )
     assert moments == [105_000]
     assert window is None
+    assert select_vlm_timestamps(moments, 100_000, 111_700, 3) == [104_000, 105_000, 106_000]
 
     # 16.7s clip: keyMoment at +14s, real person at +2s (within 15s window yet >2s away)
     moments_long, window_long = resolve_caption_moments(
@@ -701,10 +884,15 @@ def test_trigger_object_focus_prompt_and_face_reject_reasons():
         ],
     }
     assert extract_trigger_objects(person_only) == ["person"]
-    assert "Focus your description on the person(s)" in build_focus_line(["person"])
+    person_hint = build_focus_line(["person"])
+    assert "If a person is visible" in person_hint
+    assert "If nobody is visible" in person_hint
     assert build_focus_line(["vehicle"]) == ""
     assert build_focus_line(["person", "vehicle"]) == ""
-    assert "Focus your description on the animal(s)" in build_focus_line(["animal"])
+    animal_hint = build_focus_line(["animal"])
+    assert "Describe the animal(s)" in animal_hint
+    assert "any person with them" in animal_hint
+    assert "ignore stationary background vehicles" in animal_hint
     assert "Focus your description on the package" in build_focus_line(["package"])
 
     # Verify FaceRecognizer aggregates reject_reason counts on FaceEventResult

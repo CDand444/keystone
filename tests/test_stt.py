@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,6 +21,8 @@ import aiohttp
 import numpy as np
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
+from keystone_perception.vlm import CameraNotAllowedError
 
 from keystone import stt as stt_mod
 from keystone.config import Config, SttConfig, load_config
@@ -124,12 +127,14 @@ class _FakeTranscriber:
         self.segments = segments or []
         self.exc = exc
         self.calls: list[int] = []
+        self.cameras: list[str | None] = []
 
     async def prepare(self) -> None:
         return None
 
-    async def transcribe(self, audio: np.ndarray):
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None):
         self.calls.append(int(audio.size))
+        self.cameras.append(camera_id)
         if self.exc is not None:
             raise self.exc
         return list(self.segments)
@@ -188,11 +193,13 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert cfg.stt.backend == "onnx"
     assert cfg.stt.model == "whisper-base"
     assert cfg.stt.quantization == "int8"
+    assert cfg.stt.cuda_encoder is False
     assert cfg.stt.model_dir == str(cfg.state_dir / "models" / "whisper-base")
 
     yaml_file = tmp_path / "c.yaml"
     yaml_file.write_text(
-        "state_dir: %s\nstt:\n  enabled: true\n  model: tiny\n  language: EN\n  threads: 3\n"
+        "state_dir: %s\nstt:\n  enabled: true\n  model: tiny\n  language: EN\n"
+        "  threads: 3\n  cuda_encoder: true\n"
         % (tmp_path / "s2"),
         encoding="utf-8",
     )
@@ -205,11 +212,13 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert loaded.stt.model == "whisper-tiny"
     assert loaded.stt.language == "en"
     assert loaded.stt.threads == 3
+    assert loaded.stt.cuda_encoder is True
     assert loaded.stt.model_dir.endswith("models/whisper-tiny")
 
     monkeypatch.setenv("KEYSTONE_STT_ENABLED", "false")
     monkeypatch.setenv("KEYSTONE_STT_MODEL", "whisper-small")
     monkeypatch.setenv("KEYSTONE_STT_QUANTIZATION", "fp32")
+    monkeypatch.setenv("KEYSTONE_STT_CUDA_ENCODER", "false")
     monkeypatch.setenv("KEYSTONE_STT_MODEL_DIR", str(tmp_path / "wm"))
     monkeypatch.setenv("KEYSTONE_STT_AUTO_DOWNLOAD", "0")
     monkeypatch.setenv("KEYSTONE_STT_LANGUAGE", "de")
@@ -220,6 +229,7 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert env_cfg.stt.enabled is False
     assert env_cfg.stt.model == "whisper-small"
     assert env_cfg.stt.quantization == "fp32"
+    assert env_cfg.stt.cuda_encoder is False
     assert env_cfg.stt.model_dir == str(tmp_path / "wm")
     assert env_cfg.stt.auto_download is False
     assert env_cfg.stt.language == "de"
@@ -237,6 +247,12 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert oa.stt.base_url == "http://gpu:8000/v1"
     assert oa.stt.api_key == "sk-test"
     assert oa.stt.model == "Systran/faster-whisper-large-v3"  # passed through verbatim
+
+
+def test_stt_cuda_encoder_accepts_quoted_yaml_false(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text('stt:\n  cuda_encoder: "false"\n', encoding="utf-8")
+    assert load_config(path, use_env=False).stt.cuda_encoder is False
 
 
 def test_stt_config_validation_errors(tmp_path):
@@ -378,10 +394,40 @@ async def test_worker_admits_stt_with_priority_and_counts(tmp_path):
         await worker.submit({"command": "speechToText", "payload": {"camera": "c", "event": "e"}})
 
     disabled = _worker(cfg, None)
+    cfg.stt.allowed_cameras = ["another-camera"]
     with pytest.raises(ValueError, match="disabled"):
         await disabled.submit(
             {"command": "speechToText", "payload": {"camera": "c", "event": "e", "reqUrl": "/x"}}
         )
+    assert disabled.status()["sttSkipped"] == {"camera": 0}
+
+
+@pytest.mark.parametrize("field", ["camera", "event", "reqUrl"])
+async def test_worker_rejects_whitespace_stt_fields_before_queueing(tmp_path, field):
+    cfg = _stt_config(tmp_path)
+    cfg.stt.allowed_cameras = ["another-camera"]
+    worker = _worker(cfg, _FakeTranscriber())
+    body = {"camera": "cam", "event": "evt", "reqUrl": "/export", field: " \t "}
+    with pytest.raises(ValueError, match=field):
+        await worker.submit({"command": "speechToText", "payload": body})
+    assert worker.status()["queued"] == 0
+    assert worker.status()["sttSkipped"] == {"camera": 0}
+
+
+@pytest.mark.parametrize("backend", [OpenAICompatibleTranscriber, WhisperOnnxTranscriber])
+@pytest.mark.parametrize("kwargs", [{}, {"camera_id": "cam-indoor"}])
+async def test_stt_camera_allowlist_precedes_http_and_model_loading(tmp_path, backend, kwargs):
+    cfg = SttConfig(
+        model_dir=str(tmp_path), auto_download=False, allowed_cameras=["CAM-OUTDOOR"],
+    )
+    transcriber = backend(cfg)
+    try:
+        with pytest.raises(CameraNotAllowedError, match="speech-to-text"):
+            await transcriber.transcribe(np.zeros(16_000, dtype=np.float32), **kwargs)
+        assert transcriber.last_error is None
+        assert transcriber.transcriptions == 0
+    finally:
+        await transcriber.close()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -531,6 +577,7 @@ def test_onnx_transcript_preserves_trim_offset_and_drops_noise_segments(monkeypa
 
 @pytest.mark.parametrize(("text", "uncertain", "reject"), [
     ("Thanks for watching!", False, True), ("Bye.", True, True), ("Thank you.", True, True),
+    ("Thank you very much.", True, True), ("Thank you very much.", False, False),
     ("Bye.", False, False), ("Thank you.", False, False), ("UPS", True, False),
     ("Hello", True, False), ("Leave it at the gate", True, False),
     ("Thank you for the package.", True, False), ("Go, go!", False, False),
@@ -644,8 +691,142 @@ def test_parse_openai_segments():
     assert [(s.start_ms, s.end_ms, s.text) for s in segs] == [(0, 1250, " hello"), (2500, 3000, " world")]
     # Plain {"text": ...} (response_format=json servers) -> single whole-clip segment
     assert parse_openai_segments({"text": "hi"}, 2.0) == [SttSegment(0, 2000, "hi")]
+    assert parse_openai_segments({"text": "Thanks for watching!"}, 2.0) == []
     assert parse_openai_segments({"text": "  "}, 2.0) == []
     assert parse_openai_segments(["nope"], 2.0) == []
+
+    # Phantom 30 s window overrun hallucination ("Thank you." on a 4.5 s bird clip) must be
+    # dropped AND must NOT fall back to top-level data["text"].
+    phantom = {
+        "text": "Thank you.",
+        "segments": [
+            {
+                "start": 0.59,
+                "end": 30.57,
+                "text": "Thank you.",
+                "avg_logprob": -0.693,
+                "compression_ratio": 0.556,
+                "no_speech_prob": 0.0,
+            }
+        ],
+    }
+    assert parse_openai_segments(phantom, 4.5) == []
+
+    # All segments filtered as no-speech must NOT resurrect via top-level data["text"]
+    all_rejected = {
+        "text": "Leave it here.",
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "Leave it here.", "no_speech_prob": 0.85, "avg_logprob": -1.5}
+        ],
+    }
+    assert parse_openai_segments(all_rejected, 3.0) == []
+
+    # Confident in-bounds "Thank you." at a door is preserved
+    confident_thanks = {
+        "text": "Thank you.",
+        "segments": [
+            {
+                "start": 0.8,
+                "end": 1.6,
+                "text": "Thank you.",
+                "avg_logprob": -0.35,
+                "compression_ratio": 0.556,
+                "no_speech_prob": 0.02,
+            }
+        ],
+    }
+    assert parse_openai_segments(confident_thanks, 4.5) == [SttSegment(800, 1600, "Thank you.")]
+
+    # High compression_ratio / repetition loop is dropped
+    repetitive = {
+        "text": "go go go go go go go go",
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "go go go go go go go go", "compression_ratio": 3.1}
+        ],
+    }
+    assert parse_openai_segments(repetitive, 3.0) == []
+
+    # Long multi-window conversation with ordinary domain-vocabulary reuse across 108 s must NOT
+    # be rejected by whole-clip compression ratio (both with and without server compression_ratio).
+    base_sentences = [
+        "Leaving the delivery package on the front porch bench by the front door.",
+        "The delivery truck is parked near the front gate along the side driveway.",
+        "Please ring the front door bell if the delivery package needs a signature.",
+        "Stacking the heavy delivery box beside the porch railing out of the rain.",
+        "Checking the delivery label for the front porch drop near the driveway gate.",
+        "Bringing the next delivery box up the front porch steps from the truck.",
+    ]
+    delivery_sentences = [
+        f"{s[:-1]} for order number {100 + i}." for i, s in enumerate(base_sentences * 3)
+    ]
+    assert stt_mod._compression_ratio(" ".join(delivery_sentences)) > stt_mod.COMPRESSION_RATIO_THRESHOLD
+    for include_ratio in (True, False):
+        long_conv = {
+            "text": " ".join(delivery_sentences),
+            "segments": [
+                {
+                    "start": i * 6.0,
+                    "end": (i + 1) * 6.0,
+                    "text": text,
+                    "avg_logprob": -0.25,
+                    "no_speech_prob": 0.01,
+                    **({"compression_ratio": 1.02} if include_ratio else {}),
+                }
+                for i, text in enumerate(delivery_sentences)
+            ],
+        }
+        assert len(parse_openai_segments(long_conv, 108.0)) == 18
+
+    # A repetition loop inside one 30 s window drops only that window, keeping valid later speech
+    mixed_windows = {
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "Please wait."},
+            {"start": 2.0, "end": 4.0, "text": "Please wait."},
+            {"start": 4.0, "end": 6.0, "text": "Please wait."},
+            {"start": 6.0, "end": 8.0, "text": "Please wait."},
+            {"start": 32.0, "end": 34.5, "text": "Leave it at the porch."},
+        ]
+    }
+    assert parse_openai_segments(mixed_windows, 40.0) == [
+        SttSegment(32_000, 34_500, "Leave it at the porch.")
+    ]
+
+    # Out-of-clip copies (start >= duration_s) must not poison a valid in-clip cue
+    trailing_phantoms = {
+        "segments": [
+            {"start": 0.5, "end": 2.0, "text": "Please wait."},
+            {"start": 5.0, "end": 6.5, "text": "Please wait."},
+            {"start": 7.0, "end": 8.5, "text": "Please wait."},
+            {"start": 9.0, "end": 10.5, "text": "Please wait."},
+        ]
+    }
+    assert parse_openai_segments(trailing_phantoms, 4.5) == [SttSegment(500, 2000, "Please wait.")]
+
+    # Repetition loop crossing a 30 s wall-clock boundary (e.g., window resumed at 25 s) must be
+    # rejected both with Whisper's seek metadata and without it, while preserving unrelated speech.
+    cross_boundary_no_seek = {
+        "segments": [
+            {"start": 0.0, "end": 3.0, "text": "Hello there."},
+            {"start": 27.0, "end": 28.0, "text": "Please wait."},
+            {"start": 28.0, "end": 29.0, "text": "Please wait."},
+            {"start": 30.0, "end": 31.0, "text": "Please wait."},
+            {"start": 31.0, "end": 32.0, "text": "Please wait."},
+            {"start": 40.0, "end": 43.0, "text": "Leave it at the porch."},
+        ]
+    }
+    assert parse_openai_segments(cross_boundary_no_seek, 45.0) == [
+        SttSegment(0, 3000, "Hello there."),
+        SttSegment(40_000, 43_000, "Leave it at the porch."),
+    ]
+    cross_boundary_with_seek = {
+        "segments": [
+            {"seek": 2500, "start": 27.0, "end": 28.0, "text": "Please wait."},
+            {"seek": 2500, "start": 28.0, "end": 29.0, "text": "Please wait."},
+            {"seek": 2500, "start": 30.0, "end": 31.0, "text": "Please wait."},
+            {"seek": 2500, "start": 31.0, "end": 32.0, "text": "Please wait."},
+        ]
+    }
+    assert parse_openai_segments(cross_boundary_with_seek, 40.0) == []
 
 
 async def test_openai_compatible_backend_posts_wav(tmp_path):
@@ -689,6 +870,164 @@ async def test_openai_compatible_backend_posts_wav(tmp_path):
     finally:
         await t.close()
         await runner.cleanup()
+
+
+@pytest.fixture
+def windowed_stt_clip():
+    sr = stt_mod.SAMPLE_RATE
+    # The small DC bias is present in the original samples uploaded to the server.
+    audio = np.full(20 * sr, 0.05, dtype=np.float32)
+    bursts = [(sr // 2, 2 * sr), (19 * sr // 4, 25 * sr // 4), (17 * sr, 18 * sr)]
+    for start, end in bursts:
+        audio[start:end] += 0.2 * np.sin(2 * np.pi * 440 * np.arange(end - start) / sr)
+    return audio, bursts
+
+
+def test_voiced_windows_skip_silence_and_move_cut_off_speech(windowed_stt_clip):
+    audio, bursts = windowed_stt_clip
+    sr = stt_mod.SAMPLE_RATE
+    assert stt_mod._voiced_windows(np.full_like(audio, 0.05), 5.0) == []
+    windows = stt_mod._voiced_windows(audio, 5.0)
+
+    assert bursts[1][0] < 5 * sr < bursts[1][1]
+    # The activity gate can add a partial 20 ms frame at either edge of a burst.
+    # Padding before the second burst stops at the quiet cut at 4,720 ms.
+    assert windows == [
+        (start_ms * sr // 1000, end_ms * sr // 1000)
+        for start_ms, end_ms in [(250, 2270), (4720, 6510), (16750, 18270)]
+    ]
+
+
+async def test_openai_windowed_requests_original_wav_and_orders_cues(windowed_stt_clip):
+    audio, _ = windowed_stt_clip
+    sr = stt_mod.SAMPLE_RATE
+    audio[19 * sr :] = audio[sr : 2 * sr]  # Voiced samples past the configured cap.
+    windows = stt_mod._voiced_windows(audio[: 19 * sr], 5.0)
+    texts = ["Leave it at the door.", "I'll get it.", "Thanks for watching."]
+    replies = {
+        stt_mod.audio_to_wav_bytes(audio[start:end]): i
+        for i, (start, end) in enumerate(windows)
+    }
+    received = []
+    last_uploaded = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.Response:
+        form = await request.post()
+        upload = form["file"]
+        assert upload.filename == "audio.wav" and upload.content_type == "audio/wav"
+        index = replies[upload.file.read()]
+        received.append((index, request.headers.get("Authorization"), {
+            key: form[key] for key in form if key != "file"
+        }))
+        # Hold the first response until the other requests are in flight.
+        if index == 0:
+            await asyncio.wait_for(last_uploaded.wait(), timeout=2)
+        if index == 2:
+            last_uploaded.set()
+        return web.json_response({"text": texts[index]})
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(
+            base_url=str(server.make_url("/v1")), model="fixture-transcribe", api_key="sk-local",
+            language="EN", window_seconds=5, max_audio_seconds=19, timeout_seconds=5,
+        ))
+        try:
+            assert await t.transcribe(audio) == [
+                SttSegment(round(start * 1000 / sr), round(end * 1000 / sr), text)
+                for (start, end), text in zip(windows[:2], texts[:2], strict=True)
+            ]
+            assert await t.transcribe(np.zeros(sr, dtype=np.float32)) == []
+            assert t.status()["windowSeconds"] == 5
+            assert t.status()["transcriptions"] == 2
+            assert sorted(received) == [
+                (index, "Bearer sk-local", {
+                    "model": "fixture-transcribe", "response_format": "json", "language": "en",
+                })
+                for index in range(3)
+            ]
+        finally:
+            await t.close()
+
+
+@pytest.mark.parametrize(("model", "field"), [
+    ("gpt-transcribe", "languages[]"),
+    ("gpt-4o-mini-transcribe", "language"),
+    ("whisper-1", "language"),
+])
+async def test_openai_language_hint_field_matches_model(windowed_stt_clip, model, field):
+    audio, _ = windowed_stt_clip
+    forms = []
+
+    async def handler(request: web.Request) -> web.Response:
+        form = await request.post()
+        forms.append({key: form.getall(key) for key in form if key != "file"})
+        return web.json_response({"text": "Hello there."})
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(
+            base_url=str(server.make_url("/v1")), model=model, language="FR", window_seconds=5,
+        ))
+        try:
+            await t.transcribe(audio)
+        finally:
+            await t.close()
+    [other] = {"language", "languages[]"} - {field}
+    assert forms
+    for form in forms:
+        assert form[field] == ["fr"] and other not in form
+
+
+async def test_openai_windowed_silent_clip_keeps_last_error(windowed_stt_clip):
+    audio, _ = windowed_stt_clip
+
+    async def handler(request: web.Request) -> web.Response:
+        await request.read()
+        return web.json_response({"error": {"message": "Incorrect API key provided."}}, status=401)
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(
+            base_url=str(server.make_url("/v1")), model="gpt-transcribe", window_seconds=5,
+        ))
+        try:
+            with pytest.raises(RuntimeError, match="HTTP 401"):
+                await t.transcribe(audio)
+            assert await t.transcribe(np.zeros(stt_mod.SAMPLE_RATE, dtype=np.float32)) == []
+            assert "HTTP 401" in t.status()["lastError"]
+        finally:
+            await t.close()
+
+
+@pytest.mark.parametrize(("model", "body", "status", "hint"), [
+    ("gpt-transcribe", "Invalid request.", 400, True),
+    ("fixture-transcribe", "Unsupported response_format.", 400, True),
+    ("fixture-transcribe", "Unsupported timestamps.", 400, True),
+    ("whisper-1", "Invalid request.", 400, False),
+    ("gpt-transcribe", "Unavailable.", 503, False),
+])
+async def test_openai_legacy_http_error_window_hint(model, body, status, hint):
+    async def handler(request: web.Request) -> web.Response:
+        await request.read()
+        return web.json_response({"error": {"message": body}}, status=status)
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(base_url=str(server.make_url("/v1")), model=model))
+        try:
+            with pytest.raises(RuntimeError, match=rf"STT server HTTP {status}:") as exc:
+                await t.transcribe(np.zeros(stt_mod.SAMPLE_RATE, dtype=np.float32))
+            assert body in str(exc.value)
+            assert ("stt.window_seconds" in str(exc.value)) == hint
+            assert "RuntimeError:" in t.status()["lastError"]
+            assert t.status()["transcriptions"] == 0
+        finally:
+            await t.close()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -766,9 +1105,73 @@ def test_openvino_int8_encoder_failure_keeps_cpu_fallback(tmp_path, monkeypatch,
     assert "set stt.quantization to fp16 or fp32" in caplog.text
 
 
+def test_openvino_int8_encoder_skips_gpu_warning_when_acceleration_disabled(
+    tmp_path, monkeypatch, caplog
+):
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    from keystone.config import AccelerationConfig
+
+    t = WhisperOnnxTranscriber(
+        SttConfig(model_dir=str(tmp_path), quantization="int8"),
+        acceleration=AccelerationConfig(enabled=False, provider="auto"),
+    )
+    (tmp_path / "generation_config.json").write_text("{}")
+    monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
+    monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
+    monkeypatch.setattr(t, "_init_vocab", lambda _: None)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [stt_mod.OPENVINO_EP, stt_mod.CPU_EP])
+    cpu = Mock()
+    cpu.get_providers.return_value = [stt_mod.CPU_EP]
+    create = Mock(side_effect=[cpu, cpu])
+    monkeypatch.setattr(ort, "InferenceSession", create)
+    with caplog.at_level("WARNING"):
+        t._load_sync()
+    assert t.status()["encoderProvider"] == t.status()["decoderProvider"] == stt_mod.CPU_EP
+    assert "set stt.quantization to fp16 or fp32" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("devices", "warned"),
+    [((("CPU", "CPU"),), False), ((("CPU", "CPU"), ("GPU.0", "Intel GPU")), True)],
+)
+def test_openvino_int8_encoder_gpu_warning_needs_an_openvino_gpu(
+    tmp_path, monkeypatch, caplog, devices, warned
+):
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    from keystone import ort_runtime
+
+    t = WhisperOnnxTranscriber(SttConfig(model_dir=str(tmp_path), quantization="int8"))
+    (tmp_path / "generation_config.json").write_text("{}")
+    monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
+    monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
+    monkeypatch.setattr(t, "_init_vocab", lambda _: None)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [stt_mod.OPENVINO_EP, stt_mod.CPU_EP])
+    monkeypatch.setattr(
+        ort_runtime, "probe_openvino_status", lambda: ort_runtime.OpenVinoProbeResult(devices)
+    )
+    cpu = Mock()
+    cpu.get_providers.return_value = [stt_mod.CPU_EP]
+    sessions = [RuntimeError("the graph is not acyclic"), cpu, cpu] if warned else [cpu, cpu]
+    create = Mock(side_effect=sessions)
+    monkeypatch.setattr(ort, "InferenceSession", create)
+    with caplog.at_level("WARNING"):
+        t._load_sync()
+    assert t.status()["encoderProvider"] == stt_mod.CPU_EP
+    first_provider = create.call_args_list[0].kwargs["providers"][0]
+    assert first_provider == (stt_mod.OPENVINO_EP if warned else stt_mod.CPU_EP)
+    assert ("set stt.quantization to fp16 or fp32" in caplog.text) is warned
+
+
 def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
     from tokenizers import Tokenizer
 
+    from keystone.ort_runtime import CPU_EP, OPENVINO_EP, guard_session
+
+    encoder = f"{OPENVINO_EP}(GPU)"
     t = WhisperOnnxTranscriber(SttConfig(model_dir=str(tmp_path), quantization="fp16"))
     (tmp_path / "generation_config.json").write_text("{}")
     monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
@@ -776,9 +1179,9 @@ def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
     monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
     monkeypatch.setattr(t, "_init_vocab", lambda _: None)
     create = Mock(side_effect=[
-        (Mock(), "OpenVINOExecutionProvider(GPU)"),
+        (guard_session(Mock(), label="stt:test:encoder", provider=encoder), encoder),
         RuntimeError("Subgraph output (logits) is an outer scope value being returned directly."),
-        (Mock(), "CPUExecutionProvider"),
+        (guard_session(Mock(), label="stt:test:decoder", provider=CPU_EP), CPU_EP),
     ])
     monkeypatch.setattr(stt_mod, "create_onnx_session", create)
     t._load_sync()
@@ -1019,7 +1422,8 @@ class _NullVision:
 
 
 @needs_ffmpeg
-async def test_e2e_loopback_speech_to_text(tmp_path):
+@pytest.mark.parametrize("restrict_cameras", [False, True])
+async def test_e2e_loopback_speech_to_text(tmp_path, restrict_cameras, caplog):
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
 
@@ -1102,6 +1506,8 @@ async def test_e2e_loopback_speech_to_text(tmp_path):
     cfg.vision.provider = "disabled"
     cfg.web.enabled = False
     cfg.stt.enabled = True
+    if restrict_cameras:
+        cfg.stt.allowed_cameras = ["CAM:GATE"]
 
     fake = _FakeTranscriber([SttSegment(100, 1_400, "Package for you.")])
     runtime = KeystoneRuntime(cfg, embedder=_NullEmbedder(), vision=_NullVision(), stt=fake)  # type: ignore[arg-type]
@@ -1129,23 +1535,21 @@ async def test_e2e_loopback_speech_to_text(tmp_path):
         await asyncio.wait_for(control_ready.wait(), timeout=10)
 
         ws: web.WebSocketResponse = ws_holder["ws"]
-        req_id, frame = make_request(
-            "speechToText",
-            {
-                "camera": "cam-gate",
-                "event": "evt-stt-1",
-                "channel": 0,
-                "start": 1_700_000_000_000,
-                "end": 1_700_000_003_000,
-                "type": "rotating",
-                "format": "mp4",
-                "skipVideo": True,
-                "createEvent": False,
-                "reqUrl": "/internal/aiprocessors/video/export?camera=cam-gate&channel=0"
-                "&start=1700000000000&end=1700000003000&type=rotating&format=mp4&skipVideo=true",
-                "resUrl": "/internal/aiprocessors/speech-to-text",
-            },
-        )
+        body = {
+            "camera": "cam-gate",
+            "event": "evt-stt-1",
+            "channel": 0,
+            "start": 1_700_000_000_000,
+            "end": 1_700_000_003_000,
+            "type": "rotating",
+            "format": "mp4",
+            "skipVideo": True,
+            "createEvent": False,
+            "reqUrl": "/internal/aiprocessors/video/export?camera=cam-gate&channel=0"
+            "&start=1700000000000&end=1700000003000&type=rotating&format=mp4&skipVideo=true",
+            "resUrl": "/internal/aiprocessors/speech-to-text",
+        }
+        req_id, frame = make_request("speechToText", body)
         await ws.send_bytes(frame)
         await asyncio.wait_for(callback_event.wait(), timeout=20)
 
@@ -1178,6 +1582,40 @@ async def test_e2e_loopback_speech_to_text(tmp_path):
         assert status["stt"]["enabled"] is True
         assert status["stt"]["completed"] == 1 and status["stt"]["segments"] == 1
         assert status["worker"]["sttCompleted"] == 1
+        assert status["worker"]["sttSkipped"] == {"camera": 0}
+        assert fake.cameras == ["cam-gate"]
+
+        if restrict_cameras:
+            caplog.clear()
+            worker = runtime.worker
+            recent = (list(worker.recent_events), list(worker.recent_activity))
+            with caplog.at_level(logging.INFO, logger="keystone.worker"):
+                for camera, req_camera, logged_cam in (
+                    ("cam-indoor", "cam-indoor", "cam-indoor"),
+                    ("-:-", "-:-", "-:-"),
+                    ("cam-gate", "cam-indoor", "cam-indoor"),
+                ):
+                    callback_event.clear()
+                    event = f"excluded-{camera}-{req_camera}"
+                    excluded = {
+                        **body,
+                        "camera": camera,
+                        "event": event,
+                        "reqUrl": body["reqUrl"].replace("camera=cam-gate", f"camera={req_camera}"),
+                    }
+                    _, frame = make_request("speechToText", excluded)
+                    await ws.send_bytes(frame)
+                    await asyncio.wait_for(callback_event.wait(), timeout=5)
+                    await asyncio.wait_for(worker._queue.join(), timeout=5)
+                    assert callbacks[-1] == {"camera": camera, "event": event, "stt": []}
+                    assert f"Skipping speechToText event={event} cam={logged_cam} reason=camera" in caplog.messages
+            assert len(export_queries) == 1 and fake.cameras == ["cam-gate"]
+            assert (list(worker.recent_events), list(worker.recent_activity)) == recent
+            status = worker.status()
+            assert status["sttSkipped"] == {"camera": 3}
+            assert status["sttCompleted"] == status["sttSegments"] == status["completed"] == 1
+            assert status["sttFailed"] == status["sttEmpty"] == status["failed"] == 0
+            assert all(record.levelno < logging.WARNING for record in caplog.records)
     finally:
         await runtime.stop()
         for runner in runners:

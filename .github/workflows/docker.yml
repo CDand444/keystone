@@ -2,13 +2,24 @@ name: Docker
 
 # Publishes ghcr.io/seearms/keystone, keystone-postgres and keystone-aio (both in
 # one container, for Unraid) for amd64 and arm64. main pushes :edge; a vX.Y.Z tag
-# pushes :X.Y.Z, :X.Y and :latest. Pull requests build the images without pushing.
+# pushes :X.Y.Z, :X.Y and :latest. The Release workflow starts this workflow for the
+# tag it creates, because tags pushed with GITHUB_TOKEN don't trigger workflows.
+# Pull requests build the images without pushing.
+# Keystone and Keystone AIO also publish corresponding -intel and -cuda tags for amd64.
+#
+# Each platform builds on a native runner, because emulating arm64 with QEMU made the
+# pip install layer about ten times slower. On pushes, each build uploads its image by
+# digest and the merge job tags one multi-platform manifest per image.
+# Changes only to the docs site (docs/) don't build images; tag pushes always do.
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["docs/**"]
   pull_request:
+    paths-ignore: ["docs/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,6 +30,99 @@ concurrency:
 
 jobs:
   image:
+    runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: &images
+          - name: keystone
+            dockerfile: Dockerfile
+          - name: keystone-postgres
+            dockerfile: docker/Dockerfile.postgres
+          - name: keystone-aio
+            dockerfile: docker/Dockerfile.aio
+        platform:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env: &image-env
+      IMAGE: ghcr.io/seearms/${{ matrix.image.name }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - &check-version
+        name: Tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(python3 scripts/release.py --current)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME must match APP_VERSION in src/keystone/brand.py ($version)."
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - &ghcr-login
+        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Labels only; the merge job applies these tags to the multi-platform manifest.
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: &tags |
+            type=edge,branch=main
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+          labels: &oci-labels |
+            org.opencontainers.image.url=https://keystone.armstr.ng
+            org.opencontainers.image.documentation=https://keystone.armstr.ng
+            org.opencontainers.image.authors=Colin Armstrong <colin@armstr.ng>
+            org.opencontainers.image.vendor=Colin Armstrong (https://armstr.ng)
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.image.dockerfile }}
+          platforms: linux/${{ matrix.platform.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha,scope=${{ env.IMAGE }}-${{ matrix.platform.arch }}
+          # A pull request's cache would serve only that pull request and could evict main's.
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-{1}', env.IMAGE, matrix.platform.arch) || '' }}
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      # Arch comes first so the merge job's pattern for keystone doesn't also match keystone-aio.
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-${{ matrix.platform.arch }}-${{ matrix.image.name }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    if: github.event_name != 'pull_request'
+    needs: image
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -26,31 +130,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: ghcr.io/seearms/keystone
-            dockerfile: Dockerfile
-          - image: ghcr.io/seearms/keystone-postgres
-            dockerfile: docker/Dockerfile.postgres
-          - image: ghcr.io/seearms/keystone-aio
-            dockerfile: docker/Dockerfile.aio
+        image: *images
+    env: *image-env
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*-${{ matrix.image.name }}
+          merge-multiple: true
 
-      - name: Tag matches the app version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          if [ "v$version" != "$GITHUB_REF_NAME" ] || ! grep -Fxq "APP_VERSION = \"$version\"" src/keystone/brand.py; then
-            echo "::error::Tag $GITHUB_REF_NAME must match pyproject.toml and brand.py (pyproject has $version)."
-            exit 1
-          fi
-
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -59,20 +151,98 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ matrix.image }}
-          tags: |
-            type=edge,branch=main
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
+          images: ${{ env.IMAGE }}
+          tags: *tags
+
+      - name: Tag the multi-platform image
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[] | "--tag=" + .' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:$DOCKER_METADATA_OUTPUT_VERSION"
+
+  intel:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: keystone
+            dockerfile: Dockerfile
+          - name: keystone-aio
+            dockerfile: docker/Dockerfile.aio
+    env: *image-env
+
+    steps:
+      - uses: actions/checkout@v4
+      - *check-version
+      - uses: docker/setup-buildx-action@v3
+      - *ghcr-login
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: suffix=-intel,onlatest=true
+          tags: *tags
+          labels: *oci-labels
 
       - uses: docker/build-push-action@v6
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
+          file: ${{ matrix.image.dockerfile }}
+          target: intel
+          platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          cache-from: type=gha,scope=${{ env.IMAGE }}-amd64-intel
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-amd64-intel', env.IMAGE) || '' }}
+
+  cuda:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: keystone
+            dockerfile: Dockerfile
+          - name: keystone-aio
+            dockerfile: docker/Dockerfile.aio
+    env: *image-env
+
+    steps:
+      - uses: actions/checkout@v4
+      - *check-version
+      - uses: docker/setup-buildx-action@v3
+      - *ghcr-login
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: suffix=-cuda,onlatest=true
+          tags: *tags
+          labels: *oci-labels
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.image.dockerfile }}
+          target: cuda
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Reuse the runtime stage cached by the amd64 image build, but export nothing:
+          # the CUDA wheel layer (about 1.4 GB) changes with every commit to src/ and
+          # installs in about 30 s, so caching it would only push other caches out.
+          cache-from: type=gha,scope=${{ env.IMAGE }}-amd64

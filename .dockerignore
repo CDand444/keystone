@@ -5,7 +5,10 @@
 !docker/Dockerfile.postgres
 !docker/init-protect-db.sql
 !docker/init-protect-ssl.sh
+!docker/postgres-entrypoint.sh
 !docker/Dockerfile.aio
+!docker/cuda-requirements.txt
+!docker/install-intel.sh
 !docker/aio-entrypoint.sh
 !config.example.yaml
 !pyproject.toml
@@ -14,5 +17,13 @@
 !NOTICE
 !src/
 !src/**
+!packages/
+!packages/keystone-perception/
+!packages/keystone-perception/src/
+!packages/keystone-perception/src/**
+!packages/keystone-perception/NOTICE
+!packages/keystone-perception/LICENSE
+!packages/keystone-perception/README.md
+!packages/keystone-perception/pyproject.toml
 **/__pycache__/
 **/*.pyc

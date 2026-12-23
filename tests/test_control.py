@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import socket
 import ssl
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -14,9 +17,17 @@ from aiohttp.test_utils import make_mocked_request
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
-from keystone.config import Config
-from keystone.control import ControlService, DeviceStateStore
+from keystone.app import KeystoneRuntime
+from keystone.auth import hash_password_sync
+from keystone.config import (
+    UBIQUITI_MAC_PREFIXES,
+    Config,
+    generate_unicast_mac,
+    is_ubiquiti_mac,
+)
+from keystone.control import CommandError, ControlService, DeviceStateStore
 from keystone.discovery import DISCOVERY_MCAST_GROUP, DiscoveryService, DiscoveryTarget
+from keystone.postgres import terminate_psql
 from keystone.tls import (
     build_client_ssl_context,
     build_server_ssl_context,
@@ -184,102 +195,15 @@ def test_control_profile_validation_and_normalization():
         cfg.validate_controller()
 
 
-async def test_unadopted_control_announces_without_subprotocol_errors_then_adopts(tmp_path: Path):
-    announced = asyncio.Event()
+async def test_unadopted_control_waits_for_adopt_and_logs_unexpected_mgmt_requests(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
     synced = asyncio.Event()
     seen_headers: list[dict[str, str]] = []
 
     async def ws_handler(request: web.Request) -> web.WebSocketResponse:
         seen_headers.append(dict(request.headers))
         # Simulate Protect 7.3+ device-service (no Sec-WebSocket-Protocol echoed)
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        if not request.headers.get("x-token") and request.headers.get("x-adopted") != "true":
-            announced.set()
-            await ws.close(code=1008, message=b"Not adopted yet")
-            return ws
-        await _answer_timesync(ws)
-        synced.set()
-        async for _ in ws:
-            pass
-        return ws
-
-    async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
-        await ctrl.start()
-        # Before /api/adopt, Keystone announces once to :7442 (so UNVRs without UDP 10001 still
-        # see the AI Key) without raising UCP4Error: Unexpected WebSocket subprotocol: None.
-        await asyncio.wait_for(announced.wait(), timeout=3)
-        await asyncio.sleep(0.15)
-        assert len(seen_headers) == 1
-        assert seen_headers[0]["x-adopted"] == "false"
-        assert "x-token" not in seen_headers[0]
-        assert ctrl.connected is False
-        assert ctrl.connections == 0
-        assert ctrl.last_error is None
-
-        assert await _post_adopt(cfg, token="fresh-adopt-token", protocol="WSS") == 200
-
-        await asyncio.wait_for(synced.wait(), timeout=3)
-        await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
-        assert len(seen_headers) == 2
-        assert seen_headers[1]["x-token"] == "fresh-adopt-token"
-        assert seen_headers[1]["x-adopted"] == "false"
-        assert ctrl.last_error is None
-        assert "token" not in (ctrl.store.state.get("management") or {})
-
-
-async def test_unadopted_announce_holds_open_socket_readonly_until_adopt(tmp_path: Path):
-    announced = asyncio.Event()
-    unadopted_closed = asyncio.Event()
-    synced = asyncio.Event()
-    unadopted_replies: list[bytes] = []
-
-    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        if not request.headers.get("x-token") and request.headers.get("x-adopted") != "true":
-            announced.set()
-            # Sending a command on an unadopted socket must be ignored (no replies or mutations).
-            _, wire = make_request("getInfo", {})
-            await ws.send_bytes(wire)
-            async for frame in ws:
-                if frame.type == aiohttp.WSMsgType.BINARY:
-                    unadopted_replies.append(frame.data)
-            unadopted_closed.set()
-            return ws
-        await _answer_timesync(ws)
-        synced.set()
-        async for _ in ws:
-            pass
-        return ws
-
-    async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
-        await ctrl.start()
-        await asyncio.wait_for(announced.wait(), timeout=3)
-        await asyncio.sleep(0.1)
-        assert unadopted_replies == []
-        assert ctrl.connected is False
-        assert ctrl.last_error is None
-
-        assert await _post_adopt(cfg, token="held-adopt-token") == 200
-
-        await asyncio.wait_for(unadopted_closed.wait(), timeout=3)
-        await asyncio.wait_for(synced.wait(), timeout=3)
-        await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
-        assert unadopted_replies == []
-        assert ctrl.last_error is None
-
-
-async def test_unadopted_announce_http_401_is_quiet_and_adopts_on_request(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-):
-    announced = asyncio.Event()
-    synced = asyncio.Event()
-
-    async def ws_handler(request: web.Request) -> web.StreamResponse:
-        if not request.headers.get("x-token") and request.headers.get("x-adopted") != "true":
-            announced.set()
-            return web.Response(status=401, text="Unauthorized")
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await _answer_timesync(ws)
@@ -291,9 +215,12 @@ async def test_unadopted_announce_http_401_is_quiet_and_adopts_on_request(
     caplog.set_level("WARNING", logger="keystone.control")
     async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
         await ctrl.start()
-        await asyncio.wait_for(announced.wait(), timeout=3)
-        await asyncio.sleep(0.1)
+        # Before /api/adopt, Keystone must not open :7442 (unadopted :7442 connections are
+        # rejected by Protect with 403 before host is recorded, creating an un-adoptable @ null card).
+        await asyncio.sleep(0.15)
+        assert seen_headers == []
         assert ctrl.connected is False
+        assert ctrl.connections == 0
         assert ctrl.last_error is None
         assert caplog.records == []
 
@@ -316,25 +243,33 @@ async def test_unadopted_announce_http_401_is_quiet_and_adopts_on_request(
             assert "\n" not in caplog.records[0].getMessage()
             assert "'/bad\\ninjected'" in caplog.records[0].getMessage()
 
-        assert await _post_adopt(cfg, token="after-401-token") == 200
+        assert await _post_adopt(cfg, token="fresh-adopt-token", protocol="WSS") == 200
 
         await asyncio.wait_for(synced.wait(), timeout=3)
         await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
+        assert len(seen_headers) == 1
+        assert seen_headers[0]["x-token"] == "fresh-adopt-token"
+        assert seen_headers[0]["x-adopted"] == "false"
+        assert ctrl.last_error is None
+        assert "token" not in (ctrl.store.state.get("management") or {})
 
 
-async def test_adopt_interrupts_stalled_unadopted_announce_immediately(tmp_path: Path):
-    announce_started = asyncio.Event()
-    release_stalled_announce = asyncio.Event()
+async def test_stalled_control_handshake_times_out_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import keystone.control as control_mod
+
+    monkeypatch.setattr(control_mod, "_WS_HANDSHAKE_TIMEOUT_S", 0.05)
+    release_first = asyncio.Event()
     synced = asyncio.Event()
-    seen_tokens: list[str | None] = []
+    attempts = 0
 
     async def ws_handler(request: web.Request) -> web.StreamResponse:
-        token = request.headers.get("x-token")
-        seen_tokens.append(token)
-        if not token and request.headers.get("x-adopted") != "true":
-            announce_started.set()
-            await release_stalled_announce.wait()
-            return web.Response(status=401)
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await release_first.wait()
+            return web.Response(status=500)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await _answer_timesync(ws)
@@ -343,51 +278,152 @@ async def test_adopt_interrupts_stalled_unadopted_announce_immediately(tmp_path:
             pass
         return ws
 
-    async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
+    async with _control_fixture(tmp_path, ws_handler, pending_token="retry-token") as (ctrl, _cfg):
         try:
             await ctrl.start()
-            await asyncio.wait_for(announce_started.wait(), timeout=3)
-
-            # Controller never answers the unadopted upgrade; /api/adopt must interrupt it
-            # immediately rather than waiting behind the stalled handshake.
-            assert await _post_adopt(cfg, token="interrupt-adopt-token") == 200
-
-            await asyncio.wait_for(synced.wait(), timeout=3)
+            await asyncio.wait_for(synced.wait(), timeout=4)
             await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
-            assert seen_tokens == [None, "interrupt-adopt-token"]
-            assert ctrl.last_error is None
-            assert "token" not in (ctrl.store.state.get("management") or {})
-        finally:
-            release_stalled_announce.set()
-
-
-async def test_stalled_unadopted_announce_times_out_and_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    import keystone.control as control_mod
-
-    monkeypatch.setattr(control_mod, "_WS_HANDSHAKE_TIMEOUT_S", 0.05)
-    release_first = asyncio.Event()
-    retried = asyncio.Event()
-    attempts = 0
-
-    async def ws_handler(request: web.Request) -> web.StreamResponse:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            await release_first.wait()
-            return web.Response(status=401)
-        retried.set()
-        return web.Response(status=401)
-
-    async with _control_fixture(tmp_path, ws_handler) as (ctrl, _cfg):
-        try:
-            await ctrl.start()
-            await asyncio.wait_for(retried.wait(), timeout=3)
             assert attempts >= 2
-            await _wait_until(lambda: ctrl.last_error is None)
+            assert ctrl.last_error is None
         finally:
             release_first.set()
+
+
+async def test_discovery_unicast_announce_loop_sends_0x2f_and_stops_when_adopted():
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.setblocking(False)
+    recv_port = receiver.getsockname()[1]
+
+    adopted_flag = False
+    bad_target = DiscoveryTarget(
+        mac="020000000001",
+        advertise_ip="2001:db8::1",  # IPv6 is invalid for v1 IPv4 discovery; must not block siblings
+        hostname="keystone-ipv6",
+        info_provider=lambda: {
+            "mac": "020000000001",
+            "type": "UP-AI-KEY",
+            "sysid": "0xa5f0",
+            "version": "2.2.8",
+            "uptime": 5,
+        },
+        adopted_provider=lambda: adopted_flag,
+    )
+    target = DiscoveryTarget(
+        mac="021122334455",
+        advertise_ip="192.0.2.50",
+        hostname="keystone-vlan",
+        info_provider=lambda: {
+            "mac": "021122334455",
+            "type": "UP-AI-KEY",
+            "sysid": "0xa5f0",
+            "version": "2.2.8",
+            "uptime": 5,
+        },
+        adopted_provider=lambda: adopted_flag,
+    )
+    svc = DiscoveryService(
+        port=0,
+        targets=[bad_target, target],
+        unicast_controller_host="127.0.0.1",
+        unicast_controller_port=recv_port,
+        unicast_interval_s=0.05,
+    )
+    loop = asyncio.get_running_loop()
+    try:
+        await svc.start()
+        pkt = await asyncio.wait_for(loop.sock_recv(receiver, 4096), timeout=3)
+        expected_primary = b"\x2f\x00\x0a" + bytes.fromhex("021122334455") + bytes([192, 0, 2, 50])
+        assert expected_primary in pkt
+        assert svc.status()["unicastAnnounces"] >= 1
+        assert svc.status()["replyAttempts"] == 0
+
+        adopted_flag = True
+        await _wait_until(lambda: svc._unicast_task is not None and svc._unicast_task.done())
+    finally:
+        await svc.stop()
+        receiver.close()
+
+
+async def test_cli_announce_sends_unicast_v1_packet_and_validates_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    from keystone.cli import main as cli_main
+
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(2.0)
+    recv_port = receiver.getsockname()[1]
+
+    state_dir = tmp_path / "state"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        f"state_dir: {state_dir}\n"
+        "controller:\n"
+        "  host: 127.0.0.1\n"
+        "device:\n"
+        "  hostname: keystone-cli\n"
+        "  advertise_ip: 192.0.2.77\n",
+        encoding="utf-8",
+    )
+
+    try:
+        # Fails cleanly when no port is given.
+        assert cli_main(["announce", "-c", str(cfg_path)]) == 1
+        assert "ss -ulpn | grep unifi-protect" in capsys.readouterr().err
+
+        # Fails cleanly before Keystone has persisted a device MAC (and does not create state).
+        assert cli_main(["announce", "-c", str(cfg_path), "--port", str(recv_port)]) == 1
+        assert "Start Keystone first" in capsys.readouterr().err
+        assert not (state_dir / "device-state.json").exists()
+
+        # Persisted MAC is announced without mutating device-state.json.
+        store = DeviceStateStore(state_dir, "0266778899AA")
+        before_bytes = store.path.read_bytes()
+        assert cli_main(["announce", "-c", str(cfg_path), "--port", str(recv_port)]) == 0
+        out = capsys.readouterr().out
+        assert "0266778899AA" in out
+        assert f"127.0.0.1:{recv_port}" in out
+        assert store.path.read_bytes() == before_bytes
+
+        pkt, _addr = receiver.recvfrom(4096)
+        expected_primary = b"\x2f\x00\x0a" + bytes.fromhex("0266778899AA") + bytes([192, 0, 2, 77])
+        assert expected_primary in pkt
+        assert b"UP-AI-KEY" in pkt
+
+        # Persisted daemon MAC wins over an un-restarted config MAC edit, and a broken AI Key
+        # target (e.g. IPv6 advertise_ip) does not prevent announcing a valid AI Port sibling.
+        DeviceStateStore(state_dir / "aiport", "02123456789A")
+        cfg_path.write_text(
+            f"state_dir: {state_dir}\n"
+            "controller:\n"
+            "  host: 127.0.0.1\n"
+            "device:\n"
+            "  hostname: keystone-cli\n"
+            "  mac: 02FFFFFF0001\n"
+            "  advertise_ip: 2001:db8::1\n"
+            "aiport:\n"
+            "  enabled: true\n"
+            "  hostname: keystone-aiport\n"
+            "  advertise_ip: 192.0.2.88\n",
+            encoding="utf-8",
+        )
+        assert cli_main(["announce", "-c", str(cfg_path), "--port", str(recv_port)]) == 1
+        io = capsys.readouterr()
+        assert "0266778899AA" in io.err
+        assert "02FFFFFF0001" not in io.err
+        assert "02123456789A" in io.out
+        pkt_ap, _addr = receiver.recvfrom(4096)
+        expected_ap = b"\x2f\x00\x0a" + bytes.fromhex("02123456789A") + bytes([192, 0, 2, 88])
+        assert expected_ap in pkt_ap
+    finally:
+        receiver.close()
+
+    # Invalid discovery_controller_port is rejected by config validation.
+    bad_cfg = Config(state_dir=tmp_path / "bad_state")
+    bad_cfg.device.discovery_controller_port = 70000
+    with pytest.raises(ValueError, match="discovery_controller_port"):
+        bad_cfg.resolve_defaults()
 
 
 async def test_discovery_multicast_joins_advertise_ip_and_default_interface(
@@ -719,3 +755,1295 @@ async def test_adopt_accepts_hostname_resolved_peer_and_logs_rejections(
     assert resp_bad_proto.status == 400
     assert "invalid adoption payload" in caplog.text
     assert "secret-token-should-not-log" not in caplog.text
+
+
+async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from keystone.app import KeystoneRuntime
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.controller.host = "127.0.0.1"
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.stt.enabled = True
+    cfg.faces.enabled = True
+    cfg.vision.provider = "ollama"
+    cfg.vision.model = "qwen3.5:9b"
+    cfg.resolve_defaults()
+
+    store = DeviceStateStore(cfg.state_dir)
+    dispatched: list[dict] = []
+
+    async def fake_job(job: dict) -> dict:
+        dispatched.append(job)
+        return {"status": "queued"}
+
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=fake_job,
+        queue_status=lambda: {},
+    )
+
+    # Unadopted device never surfaces stale Protect-side settings.
+    assert ctrl.protect_ai_settings == {}
+
+    store.state["adopted"] = True
+    store.save()
+
+    caplog.set_level("INFO", logger="keystone.control")
+
+    # Protect 7.4 pushes enableSTT=false on fresh adoption behind Basic Understanding (On/All).
+    push = {
+        "deepModeSupported": True,
+        "enableFaceEnhance": True,
+        "enableFaceRecognize": False,
+        "enableLprRecognize": False,
+        "enableRAM": True,
+        "enableSTT": False,
+        "region": "US",
+    }
+    assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
+    assert ctrl.protect_ai_settings == {
+        "ram": True,
+        "stt": False,
+        "faceRecognition": False,
+        "lpr": False,
+        "faceEnhance": True,
+    }
+    stt_warnings = [r for r in caplog.records if r.levelname == "WARNING" and "enableSTT=false" in r.message]
+    assert len(stt_warnings) == 1
+    assert "Basic Understanding" in stt_warnings[0].message
+    assert "Protect reports Face Recognition off" in caplog.text
+    assert ctrl.protect_face_recognition_updated_at_ms is not None
+
+    # Repeated enableSTT=false pushes do not spam the warning log.
+    assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
+    assert len([r for r in caplog.records if r.levelname == "WARNING" and "enableSTT=false" in r.message]) == 1
+
+    assert caplog.text.count("Protect reports Face Recognition off") == 1
+    face_updated_at = ctrl.protect_face_recognition_updated_at_ms
+
+    # Syncing modelMode="basic" is acknowledged and must not clobber enable* settings.
+    assert await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"}) == {
+        "modelMode": "basic"
+    }
+    assert ctrl.protect_ai_settings["stt"] is False
+    assert ctrl.protect_ai_settings["ram"] is True
+    assert ctrl.protect_ai_settings["faceRecognition"] is False
+    assert ctrl.protect_face_recognition_updated_at_ms == face_updated_at
+
+    # Deep mode is rejected cleanly because Keystone stays in Basic Understanding.
+    with pytest.raises(CommandError) as exc_info:
+        await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "deep"})
+    assert exc_info.value.code == 95
+    ff = ctrl.get_info()["featureFlags"]
+    assert ff["aiMode"] == "basic"
+    assert ff["supportDeepMode"] is False
+    assert ff["supportVlm"] is False
+
+    # recognizeKeyFrames with postVLM=false records aiSummary=False and still dispatches the job.
+    caplog.clear()
+    await ctrl._dispatch_command(
+        "recognizeKeyFrames",
+        {"camera": "cam1", "event": "ev1", "ramType": "video", "postVLM": False},
+    )
+    assert len(dispatched) == 1
+    assert ctrl.protect_ai_settings["aiSummary"] is False
+    assert any("postVLM=false" in r.message for r in caplog.records)
+
+    # /api/status surfaces protectAiSettings, stt.protectEnabled, and vision.protectAiSummary.
+    fake_stt = SimpleNamespace(status=lambda: {"ready": True, "model": "whisper-base"})
+    runtime = KeystoneRuntime(cfg, stt=fake_stt)  # type: ignore[arg-type]
+    runtime.store = store
+    runtime.control = ctrl
+    status = runtime.get_status()
+    assert status["control"]["protectFaceRecognitionUpdatedAtMs"] == face_updated_at
+    assert status["control"]["protectAiSettings"]["stt"] is False
+    assert status["control"]["protectAiSettings"]["aiSummary"] is False
+    assert status["stt"]["protectEnabled"] is False
+    assert status["vision"]["protectAiSummary"] is False
+
+    # Turning both on in Protect clears the disabled flags.
+    caplog.clear()
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {**push, "enableSTT": True, "enableFaceRecognize": True})
+    await ctrl._dispatch_command(
+        "recognizeKeyFrames",
+        {"camera": "cam1", "event": "ev2", "ramType": "video", "postVLM": True},
+    )
+    assert ctrl.protect_ai_settings["stt"] is True
+    assert ctrl.protect_ai_settings["faceRecognition"] is True
+    assert "Protect reports Face Recognition on" in caplog.text
+    assert ctrl.protect_ai_settings["aiSummary"] is True
+    assert any("enableSTT=true" in r.message for r in caplog.records)
+    assert any("postVLM=true" in r.message for r in caplog.records)
+    status_on = runtime.get_status()
+    assert status_on["stt"]["protectEnabled"] is True
+    assert status_on["vision"]["protectAiSummary"] is True
+
+    # In Selected Only mode, an event from another camera with postVLM=false must not flip
+    # console-wide aiSummary back to False or log a misleading transition while cam1 has it on.
+    caplog.clear()
+    await ctrl._dispatch_command(
+        "recognizeKeyFrames",
+        {"camera": "cam2", "event": "ev3", "ramType": "video", "postVLM": False},
+    )
+    assert ctrl.protect_ai_settings["aiSummary"] is True
+    assert not caplog.records
+
+    # If the enabled camera itself switches to postVLM=false, aiSummary transitions to False once.
+    await ctrl._dispatch_command(
+        "recognizeKeyFrames",
+        {"camera": "cam1", "event": "ev4", "ramType": "video", "postVLM": False},
+    )
+    assert ctrl.protect_ai_settings["aiSummary"] is False
+    assert any("postVLM=false" in r.message for r in caplog.records)
+
+    # Re-adoption clears prior Protect settings so timeSync and a mode-only update do not
+    # republish stale flags from the previous adoption.
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {**push, "enableSTT": False})
+    assert ctrl.protect_ai_settings["stt"] is False
+    ctrl._set_password(cfg.device.username, "rotated-pw")
+
+    class _Transport:
+        def get_extra_info(self, key: str, default=None):
+            return ("127.0.0.1", 54321) if key == "peername" else default
+
+    readopt_req = make_mocked_request(
+        "POST",
+        "/api/readopt",
+        headers={"Content-Type": "application/json"},
+        transport=_Transport(),  # type: ignore[arg-type]
+    )
+    readopt_req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0,
+        result={
+            "username": cfg.device.username,
+            "password": "rotated-pw",
+            "protocol": "wss",
+            "token": "new-tok",
+            "hosts": ["127.0.0.1:7442"],
+        },
+    )
+
+    old_generation = ctrl._adoption_generation
+    old_epoch = ctrl._state_epoch
+    resp = await ctrl._http_adopt(readopt_req)
+    assert resp.status == 200
+    assert ctrl.protect_ai_settings == {}
+    assert ctrl.protect_face_recognition_updated_at_ms is None
+
+    ctrl._time_sync_id = "ts-readopt"
+    ctrl._pending_token = "new-tok"
+    await ctrl._handle_response({"id": "ts-readopt", "errorCode": 0}, {})
+    assert store.adopted is True
+    assert ctrl.protect_ai_settings == {}
+    assert ctrl._state_epoch == old_epoch  # Re-adoption invalidates the generation, not the epoch.
+    with pytest.raises(CommandError) as exc:
+        await ctrl._dispatch_command(
+            "changeAiInferAgentSettings",
+            {"enableFaceRecognize": True},
+            old_epoch,
+            old_generation,
+        )
+    assert exc.value.code == 409
+    assert ctrl.protect_ai_settings == {}
+    assert ctrl.protect_face_recognition_updated_at_ms is None
+    assert "protectFaceRecognitionUpdatedAtMs" not in DeviceStateStore(cfg.state_dir).state
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"})
+    assert ctrl.protect_ai_settings == {}
+
+
+@pytest.mark.parametrize(
+    ("enabled", "native_protect"),
+    [(True, True), (False, True), (True, False)],
+    ids=["ai-key-uploads", "disabled", "captions-only"],
+)
+async def test_protect_lpr_logs_transitions_only_for_ai_key_uploads(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, enabled: bool, native_protect: bool
+):
+    cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
+    cfg.lpr.enabled = enabled
+    cfg.lpr.native_protect = native_protect
+    ctrl = ControlService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    caplog.set_level("INFO", logger="keystone.control")
+
+    warning = ("WARNING", "Protect reports License Plate Recognition disabled (enableLprRecognize=false)")
+    recovery = ("INFO", "Protect enabled License Plate Recognition (enableLprRecognize=true)")
+    for value, expected in (
+        (True, None),
+        (False, warning),
+        (False, None),
+        (True, recovery),
+        (True, None),
+        (False, warning),
+    ):
+        caplog.clear()
+        push = {"enableLprRecognize": value}
+        assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
+        records = [
+            record for record in caplog.records
+            if record.name == "keystone.control" and "License Plate Recognition" in record.message
+        ]
+        if expected is None or not (enabled and native_protect):
+            assert not records
+        else:
+            level, message = expected
+            assert len(records) == 1
+            assert records[0].levelname == level
+            assert records[0].message.startswith(message)
+
+
+@pytest.mark.parametrize(
+    ("platform", "load1", "memory_reading", "expected_cpu", "expected_memory"),
+    [
+        pytest.param("linux", 1.23456, (300, 133), 0.3086, 0.5567, id="linux-fractions"),
+        pytest.param("linux", 9.0, (100, 110), 1.0, 0.0, id="linux-clamped"),
+        pytest.param("darwin", 2.0, 62.5, 0.5, 0.625, id="macos-fractions"),
+        pytest.param("darwin", -1.0, 105.5, 0.0, 1.0, id="macos-clamped"),
+    ],
+)
+async def test_system_metrics_reports_fractions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    load1: float,
+    memory_reading: float | tuple[int, int],
+    expected_cpu: float,
+    expected_memory: float,
+):
+    import keystone.control as control_mod
+
+    cfg = Config(state_dir=tmp_path / "state")
+    ctrl = ControlService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=dict,
+    )
+    monkeypatch.setattr(control_mod, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(
+        control_mod, "os", SimpleNamespace(getloadavg=lambda: (load1, 0, 0), cpu_count=lambda: 4)
+    )
+    if isinstance(memory_reading, tuple):
+        total, available = memory_reading
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text(f"MemTotal: {total} kB\nMemAvailable: {available} kB\n")
+        monkeypatch.setattr(
+            control_mod, "Path", lambda path: meminfo if path == "/proc/meminfo" else Path(path)
+        )
+    else:
+        monkeypatch.setattr(control_mod, "memory_percent", lambda: memory_reading)
+
+    result = await ctrl._dispatch_command("systemMetrics", {})
+    metrics = result["systemMetrics"]
+    assert [metric["name"] for metric in metrics] == ["CPU", "Memory", "GPU", "PsqlUsage"]
+    values = [metric["value"] for metric in metrics]
+    assert all(type(value) in (int, float) and 0 <= value <= 1 for value in values)
+    assert values == [expected_cpu, expected_memory, 0.0, 0.0]
+
+
+async def test_factory_reset_command_clears_adoption_state(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    mac = store.mac
+    store.state.update(
+        {
+            "adopted": True,
+            "management": {
+                "hosts": ["192.0.2.10:7442"],
+                "protocol": "wss",
+                "mode": 0,
+                "token": "pending-token",
+            },
+            "credential": hash_password_sync("ui", "Rotated#123"),
+            "timezone": "Europe/Bucharest",
+            "console_info": {"consoleName": "Cloud Gateway Fiber"},
+        }
+    )
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    ctrl._pending_token = "pending-token"
+
+    pg_started = asyncio.Event()
+
+    async def _pending_pg_sync() -> None:
+        pg_started.set()
+        await asyncio.sleep(3600)
+
+    pg_task = asyncio.create_task(_pending_pg_sync())
+    ctrl._pg_sync_task = pg_task
+    ctrl._pending_pg_password = "Rotated#123"
+    await pg_started.wait()
+
+    assert await ctrl._dispatch_command("factoryReset", {}) == {}
+
+    assert store.mac == mac
+    assert store.adopted is False
+    assert "management" not in store.state
+    assert "credential" not in store.state
+    assert store.state["timezone"] == "Europe/Bucharest"
+    assert store.state["console_info"]["consoleName"] == "Cloud Gateway Fiber"
+    assert ctrl._pending_token is None
+    assert pg_task.cancelled()
+    assert ctrl._pg_sync_task is None
+    assert ctrl._pending_pg_password is None
+
+    reloaded = DeviceStateStore(cfg.state_dir)
+    assert reloaded.mac == mac
+    assert reloaded.adopted is False
+    assert "management" not in reloaded.state
+    assert "credential" not in reloaded.state
+
+    # A second factoryReset is a clean no-op.
+    assert await ctrl._dispatch_command("factoryReset", {}) == {}
+    assert store.adopted is False
+
+async def test_factory_reset_replies_then_waits_for_readoption(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    reset_reply = asyncio.Event()
+    readopted = asyncio.Event()
+    attempts: list[dict[str, str]] = []
+    reply_header: dict = {}
+    reply_body: dict = {}
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        headers = dict(request.headers)
+        attempts.append(headers)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if headers.get("x-token"):
+            await _answer_timesync(ws)
+            readopted.set()
+            async for _ in ws:
+                pass
+            return ws
+        if headers.get("x-adopted") == "true":
+            await _answer_timesync(ws)
+            req_id, wire = make_request("factoryReset", {})
+            await ws.send_bytes(wire)
+            async for frame in ws:
+                if frame.type != aiohttp.WSMsgType.BINARY:
+                    continue
+                msg = decode_message(frame.data)
+                if msg.header.get("type") == "response" and msg.header.get("id") == req_id:
+                    reply_header.update(msg.header)
+                    reply_body.update(msg.body)
+                    reset_reply.set()
+            return ws
+        # Token-free unadopted connections are exactly what upstream's gate avoids.
+        await ws.close()
+        return ws
+
+    caplog.set_level("INFO", logger="keystone.control")
+    async with _control_fixture(tmp_path, ws_handler, adopted=True) as (ctrl, cfg):
+        ctrl.store.state["management"] = {
+            "hosts": [f"127.0.0.1:{ctrl.config.controller.control_port}"],
+            "protocol": "wss",
+            "mode": 0,
+        }
+        ctrl.store.state["credential"] = hash_password_sync("ui", "Rotated#123")
+        ctrl.store.save()
+
+        await ctrl.start()
+        await asyncio.wait_for(reset_reply.wait(), timeout=3)
+        assert reply_header.get("errorCode") == 0
+        assert reply_body == {}
+        assert ctrl.store.adopted is False
+        assert "management" not in ctrl.store.state
+        assert "credential" not in ctrl.store.state
+
+        await _wait_until(lambda: not ctrl.connected)
+        await _wait_until(lambda: "Waiting for Protect adoption" in caplog.text)
+        assert len(attempts) == 1
+        assert ctrl.connections == 1
+        assert ctrl.last_error is None
+        assert "Factory reset requested by Protect" in caplog.text
+
+        assert await _post_adopt(cfg, token="fresh-token") == 200
+        await asyncio.wait_for(readopted.wait(), timeout=3)
+        assert len(attempts) == 2
+        assert attempts[1].get("x-token") == "fresh-token"
+        assert attempts[1].get("x-adopted") == "false"
+        assert ctrl.connections == 2
+
+async def test_factory_reset_rejects_stale_control_mutations(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state.update(
+        {
+            "adopted": True,
+            "management": {"token": "tok", "hosts": ["192.0.2.10:7442"], "protocol": "wss"},
+            "credential": hash_password_sync("ui", "Old#123"),
+        }
+    )
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    stale_epoch = ctrl._state_epoch
+    await ctrl._dispatch_command("factoryReset", {})
+    assert store.adopted is False
+
+    with pytest.raises(CommandError) as exc:
+        await ctrl._dispatch_command(
+            "changeUserPassword",
+            {"username": "ui", "passwordOld": "Old#123", "passwordNew": "New#123"},
+            stale_epoch,
+        )
+    assert exc.value.code == 409
+    assert "credential" not in store.state
+
+    with pytest.raises(CommandError):
+        await ctrl._dispatch_command("setInfo", {"hostname": "stale"}, stale_epoch)
+    assert "name" not in store.state
+
+    with pytest.raises(CommandError) as exc:
+        await ctrl._dispatch_command(
+            "changeAiInferAgentSettings",
+            {"enableSTT": True, "enableRAM": True},
+            stale_epoch,
+        )
+    assert exc.value.code == 409
+    assert "changeAiInferAgentSettings" not in store.state
+
+async def test_factory_reset_commits_when_peer_closes_immediately(tmp_path: Path):
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await _answer_timesync(ws)
+        _, wire = make_request("factoryReset", {})
+        await ws.send_bytes(wire)
+        await ws.close()
+        return ws
+
+    async with _control_fixture(tmp_path, ws_handler, adopted=True) as (ctrl, _cfg):
+        await ctrl.start()
+        await _wait_until(lambda: not ctrl.store.adopted)
+        assert "management" not in ctrl.store.state
+        assert "credential" not in ctrl.store.state
+
+async def test_factory_reset_runs_post_reset_cleanup(tmp_path: Path):
+    called = asyncio.Event()
+
+    async def on_reset() -> None:
+        called.set()
+
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        on_reset=on_reset,
+    )
+    await ctrl._dispatch_command("factoryReset", {})
+    ctrl._restart_after_factory_reset()
+    assert ctrl._reset_cleanup_task is not None
+    await ctrl._reset_cleanup_task
+    assert called.is_set()
+
+class _FakeDiscoveryTransport:
+    def __init__(self) -> None:
+        self.sent: list[tuple[bytes, tuple[str, int]]] = []
+        self.packet = asyncio.Event()
+
+    def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.sent.append((data, addr))
+        self.packet.set()
+
+    def close(self) -> None:
+        pass
+
+
+async def test_key_reset_notifies_discovery_while_cleanup_pending(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state.update(
+        {
+            "adopted": True,
+            "management": {"token": "tok", "hosts": ["192.0.2.10:7442"], "protocol": "wss"},
+        }
+    )
+    store.save()
+
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def on_reset() -> None:
+        cleanup_started.set()
+        await release_cleanup.wait()
+
+    target = DiscoveryTarget(
+        mac=store.mac,
+        advertise_ip="192.0.2.10",
+        hostname="keystone",
+        info_provider=lambda: {"mac": store.mac},
+        adopted_provider=lambda: store.adopted,
+    )
+    discovery = DiscoveryService(
+        port=0,
+        targets=[target],
+        unicast_controller_host="192.0.2.1",
+        unicast_controller_port=10001,
+        unicast_interval_s=0.01,
+    )
+    transport = _FakeDiscoveryTransport()
+    discovery._transport = transport  # type: ignore[assignment]
+
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        on_reset=on_reset,
+        on_reset_notify=discovery.ensure_unicast_announce_loop,
+    )
+    try:
+        await ctrl._dispatch_command("factoryReset", {})
+        ctrl._restart_after_factory_reset()
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+        await asyncio.wait_for(transport.packet.wait(), timeout=2)
+        first_count = len(transport.sent)
+        assert first_count >= 1
+
+        # Re-adopt while cleanup is blocked; the announcer exits once all targets are adopted.
+        store.state["adopted"] = True
+        store.save()
+        await _wait_until(
+            lambda: discovery._unicast_task is not None and discovery._unicast_task.done()
+        )
+
+        transport.packet.clear()
+        await ctrl._dispatch_command("factoryReset", {})
+        ctrl._restart_after_factory_reset()
+        await asyncio.wait_for(transport.packet.wait(), timeout=2)
+        assert len(transport.sent) > first_count
+        assert ctrl._reset_cleanup_task is not None
+        assert not ctrl._reset_cleanup_task.done()
+    finally:
+        release_cleanup.set()
+        if ctrl._reset_cleanup_task is not None:
+            await ctrl._reset_cleanup_task
+        await discovery.stop()
+
+
+def test_clear_adoption_keeps_memory_when_save_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = DeviceStateStore(tmp_path / "state")
+    store.state.update(
+        {
+            "adopted": True,
+            "management": {"token": "tok"},
+            "credential": {"username": "ui"},
+        }
+    )
+    store.save()
+
+    def fail(_state: dict) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save_state", fail)
+    with pytest.raises(OSError):
+        store.clear_adoption()
+    assert store.adopted is True
+    assert "management" in store.state
+    assert "credential" in store.state
+
+async def test_cancelled_pg_sync_terminates_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    script = tmp_path / "slow_psql.py"
+    script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "keystone.control.build_psql_command", lambda *a, **kw: ([sys.executable, str(script)], None)
+    )
+    procs: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def recording_exec(*args: Any, **kwargs: Any):
+        proc = await real_exec(*args, **kwargs)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording_exec)
+    task = asyncio.create_task(ctrl._sync_postgres_password("pw"))
+    await _wait_until(lambda: bool(procs), timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert procs[0].returncode is not None
+
+async def test_factory_reset_clears_resetting_flag_on_save_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+
+    epoch = ctrl._state_epoch
+
+    def fail(_state: dict) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save_state", fail)
+    with pytest.raises(OSError):
+        await ctrl._factory_reset()
+    assert ctrl._resetting is False
+    assert ctrl._state_epoch == epoch
+    assert store.adopted is True
+
+async def test_pg_retry_not_scheduled_after_reset(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    await ctrl._schedule_pg_sync_retry("pw", -1)
+    assert ctrl._pg_sync_task is None
+    assert ctrl._pending_pg_password is None
+
+async def test_adopt_rejects_epoch_change_during_authentication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    monkeypatch.setattr("keystone.control.is_controller_peer", lambda *a, **kw: True)
+
+    async def stale_auth(_request: web.Request):
+        ctrl._state_epoch += 1
+        return {
+            "protocol": "wss",
+            "token": "tok",
+            "hosts": ["192.0.2.10:7442"],
+        }, None
+
+    monkeypatch.setattr(ctrl, "_parse_and_authenticate", stale_auth)
+    req = make_mocked_request("POST", "/api/adopt", headers={"Content-Type": "application/json"})
+    resp = await ctrl._http_adopt(req)
+    assert resp.status == 409
+    assert "management" not in store.state
+
+async def test_adopt_rejects_while_reset_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    monkeypatch.setattr("keystone.control.is_controller_peer", lambda *a, **kw: True)
+    ctrl._resetting = True
+    req = make_mocked_request("POST", "/api/adopt", headers={"Content-Type": "application/json"})
+    req.json = lambda: asyncio.sleep(0, result={"username": "ubnt", "password": "ubnt"})  # type: ignore[method-assign]
+    resp = await ctrl._http_adopt(req)
+    assert resp.status == 409
+    assert "management" not in store.state
+
+async def test_superseded_control_reset_is_ignored(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    old_generation = ctrl._adoption_generation
+    ctrl._adoption_generation += 1
+    with pytest.raises(CommandError) as exc:
+        await ctrl._factory_reset(old_generation)
+    assert exc.value.code == 409
+    assert store.adopted is True
+    assert ctrl._state_epoch == 0
+    assert ctrl._resetting is False
+
+async def test_failed_reset_keeps_connection_and_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    epoch = ctrl._state_epoch
+    generation = ctrl._adoption_generation
+    sent: list[bytes] = []
+
+    class _WS:
+        closed = False
+
+        async def send_bytes(self, data: bytes) -> None:
+            sent.append(data)
+
+        async def close(self, **_kw: Any) -> None:
+            self.closed = True
+
+    def fail(_state: dict) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save_state", fail)
+    ctrl._ws = _WS()  # type: ignore[assignment]
+    _, wire = make_request("factoryReset", {})
+    msg = decode_message(wire)
+    committed = await ctrl._handle_message(ctrl._ws, msg, epoch, generation)
+    assert committed is False
+    assert ctrl._state_epoch == epoch
+    assert ctrl._adoption_generation == generation
+    assert ctrl._resetting is False
+    assert ctrl._reannounce is False
+    assert sent
+    reply = decode_message(sent[0])
+    assert reply.header.get("errorCode") == 5
+    await ctrl.stop()
+
+async def test_factory_reset_requests_reannounce_without_wake(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    ctrl._reannounce = False
+    ctrl._wake.clear()
+    ctrl._restart_after_factory_reset()
+    assert ctrl._reannounce is True
+    assert not ctrl._wake.is_set()
+
+async def test_reset_barrier_held_through_reply(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+
+    class _GatedWS:
+        closed = False
+
+        async def send_bytes(self, data: bytes) -> None:
+            send_started.set()
+            await release_send.wait()
+
+        async def close(self, **_kw: Any) -> None:
+            self.closed = True
+
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+    ctrl._ws = _GatedWS()  # type: ignore[assignment]
+    _, wire = make_request("factoryReset", {})
+    msg = decode_message(wire)
+    task = asyncio.create_task(
+        ctrl._handle_message(ctrl._ws, msg, ctrl._state_epoch, ctrl._adoption_generation)
+    )
+    await asyncio.wait_for(send_started.wait(), timeout=2)
+    assert ctrl._resetting is True
+    release_send.set()
+    assert await asyncio.wait_for(task, timeout=2) is True
+    assert ctrl._resetting is False
+    await ctrl.stop()
+
+async def test_adoption_callback_skipped_after_reset(tmp_path: Path):
+    called = asyncio.Event()
+
+    async def on_adopted() -> None:
+        called.set()
+
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["management"] = {"token": "tok"}
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        on_adopted=on_adopted,
+    )
+    ctrl._time_sync_id = "ts"
+    ctrl._pending_token = "tok"
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def slow_cleanup() -> None:
+        cleanup_started.set()
+        await release_cleanup.wait()
+
+    ctrl._reset_cleanup_task = asyncio.create_task(slow_cleanup())
+    task = asyncio.create_task(
+        ctrl._handle_response({"id": "ts", "errorCode": 0}, {}, ctrl._state_epoch)
+    )
+    await cleanup_started.wait()
+    ctrl._state_epoch += 1
+    ctrl.store.state["adopted"] = False
+    release_cleanup.set()
+    await task
+    assert ctrl._adoption_task is not None
+    await ctrl._adoption_task
+    assert not called.is_set()
+
+async def test_terminate_process_kills_after_caller_cancellation():
+    class _FakeProc:
+        returncode: int | None = None
+        killed = False
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            self.killed = True
+
+        async def wait(self) -> int:
+            if self.killed:
+                self.returncode = -9
+                return -9
+            await asyncio.sleep(3600)
+            return 0
+
+    proc = _FakeProc()
+    task = asyncio.create_task(terminate_psql(proc))  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.killed is True
+
+async def test_adoption_callback_failure_does_not_abort_shutdown(tmp_path: Path):
+    async def on_adopted() -> None:
+        raise RuntimeError("search unavailable")
+
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        on_adopted=on_adopted,
+    )
+    ctrl._adoption_task = asyncio.create_task(
+        ctrl._run_adoption_callback(ctrl._state_epoch)
+    )
+    await ctrl._adoption_task
+    await ctrl.stop()
+    assert ctrl._adoption_task is None
+
+async def test_app_stop_orders_control_before_search():
+    order: list[str] = []
+
+    class _Closable:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def stop(self) -> None:
+            order.append(self.name)
+
+        async def close(self) -> None:
+            order.append(self.name)
+
+    class _History:
+        def close(self) -> None:
+            order.append("history")
+
+    fake = SimpleNamespace(
+        discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
+        aiport=None,
+        control=_Closable("control"),
+        search=_Closable("search"),
+        worker=None,
+        _mgmt_runner=None,
+        _web_runner=None,
+        enhancer=None,
+        vision=None,
+        embedder=None,
+        stt=None,
+        notifier=_Closable("notifier"),
+        history=_History(),
+    )
+    await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
+    assert order.index("control") < order.index("search")
+
+async def test_app_stop_retains_aiport_on_incomplete_retirement():
+    order: list[str] = []
+
+    class _AiPort:
+        async def stop(self) -> bool:
+            order.append("aiport")
+            return False
+
+    class _Closable:
+        async def close(self) -> None:
+            order.append("closed")
+
+    class _History:
+        def close(self) -> None:
+            order.append("history")
+
+    fake = SimpleNamespace(
+        discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
+        aiport=_AiPort(),
+        control=None,
+        search=None,
+        worker=None,
+        _mgmt_runner=None,
+        _web_runner=None,
+        enhancer=None,
+        vision=None,
+        embedder=None,
+        stt=None,
+        notifier=_Closable(),
+        history=_History(),
+    )
+    await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
+    assert fake.aiport is not None
+    assert order[0] == "aiport"
+
+
+def _make_pg_sync_control(tmp_path: Path) -> ControlService:
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    return ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+
+
+async def test_sync_postgres_password_uses_set_role_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(return_value=(0, ""))
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    await ctrl._sync_postgres_password("pa'ss")
+
+    assert run_sql.await_count == 1
+    sql = run_sql.await_args_list[0].args[2]
+    assert "\\set VERBOSITY verbose\n" in sql
+    assert 'SET ROLE "unifi-protect";\n' in sql
+    assert "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'pa''ss';\n" in sql
+    assert sql.endswith("RESET ROLE;\n")
+
+
+async def test_sync_postgres_password_falls_back_on_sqlstate_42501(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(
+        side_effect=[
+            (1, 'ERROR:  42501: permission denied to set role "unifi-protect"\nLOCATION: guc.c'),
+            (0, ""),
+        ]
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    await ctrl._sync_postgres_password("rotated-secret")
+
+    assert run_sql.await_count == 2
+    assert 'SET ROLE "unifi-protect";\n' in run_sql.await_args_list[0].args[2]
+    assert (
+        run_sql.await_args_list[1].args[2]
+        == "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'rotated-secret';\n"
+    )
+
+
+async def test_sync_postgres_password_does_not_retry_non_permission_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(
+        return_value=(2, "psql: error: connection to server failed: Connection refused")
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    with pytest.raises(CommandError, match="exited 2"):
+        await ctrl._sync_postgres_password("secret-pw")
+
+    assert run_sql.await_count == 1
+
+
+async def test_sync_postgres_password_raises_and_redacts_when_both_paths_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    secret = "s'ecret-999"
+    run_sql = AsyncMock(
+        side_effect=[
+            (1, 'ERROR:  42501: permission denied to set role "unifi-protect"'),
+            (1, f"ERROR:  permission denied for ALTER ROLE 's''ecret-999' ({secret})"),
+        ]
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    with caplog.at_level("WARNING"), pytest.raises(CommandError, match="exited 1"):
+        await ctrl._sync_postgres_password(secret)
+
+    assert run_sql.await_count == 2
+    assert secret not in caplog.text
+    assert "s''ecret-999" not in caplog.text
+    assert "<redacted>" in caplog.text
+
+
+@pytest.mark.parametrize("with_aiport", [False, True])
+async def test_runtime_stop_closes_flv_before_management_cleanup_and_can_retry(with_aiport):
+    search = SimpleNamespace(stop=AsyncMock())
+    aiport = SimpleNamespace(close_flv_sinks=AsyncMock(), stop=AsyncMock(return_value=True)) if with_aiport else None
+    cleanup_entered = asyncio.Event()
+
+    async def hold_cleanup():
+        cleanup_entered.set()
+        await asyncio.Future()
+
+    runtime = SimpleNamespace(
+        discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
+        aiport=aiport,
+        control=None,
+        search=search,
+        worker=None,
+        _mgmt_runner=SimpleNamespace(cleanup=hold_cleanup),
+        _web_runner=None,
+        enhancer=None,
+        vision=None,
+        embedder=SimpleNamespace(close=AsyncMock()),
+        stt=None,
+        notifier=SimpleNamespace(close=AsyncMock()),
+        history=SimpleNamespace(close=lambda: None),
+    )
+    stopped = asyncio.create_task(KeystoneRuntime.stop(runtime))  # type: ignore[arg-type]
+    await asyncio.wait_for(cleanup_entered.wait(), 1)
+    if aiport is not None:
+        aiport.close_flv_sinks.assert_awaited_once()
+        aiport.stop.assert_not_awaited()
+    stopped.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopped
+
+    # Retry even if cleanup failed, then ensure repeated stops cannot lose or stop search twice.
+    runtime._mgmt_runner.cleanup = AsyncMock()
+    retained = runtime.search is search
+    await KeystoneRuntime.stop(runtime)  # type: ignore[arg-type]
+    await KeystoneRuntime.stop(runtime)  # type: ignore[arg-type]
+    assert retained
+    search.stop.assert_awaited_once()
+    assert runtime.search is None
+    if aiport is not None:
+        assert aiport.close_flv_sinks.await_count == 2
+        aiport.stop.assert_awaited_once()
+        assert runtime.aiport is None
+
+
+def test_generate_unicast_mac_uses_ubiquiti_oui():
+    for _ in range(32):
+        mac = generate_unicast_mac()
+        assert len(mac) == 12
+        assert mac[:6] in UBIQUITI_MAC_PREFIXES
+        assert int(mac[:2], 16) & 1 == 0
+        assert is_ubiquiti_mac(mac) is True
+
+    # Protect clears the locally administered bit (0x02) before checking the OUI prefix.
+    assert is_ubiquiti_mac("96:2A:6F:11:22:33") is True
+    assert is_ubiquiti_mac("02:11:22:33:44:55") is False
+    assert is_ubiquiti_mac("not-a-mac") is False
+
+
+def test_device_state_store_migrates_unadopted_mac_and_clears_adoption_on_mac_change(tmp_path: Path):
+    # 1. Existing adopted non-Ubiquiti MAC is preserved (never silently breaks Protect < 7.4.118).
+    adopted_dir = tmp_path / "adopted"
+    adopted_dir.mkdir()
+    (adopted_dir / "device-state.json").write_text(
+        '{"mac": "021122334455", "adopted": true, "management": {"token": "tok"}}',
+        encoding="utf-8",
+    )
+    adopted_store = DeviceStateStore(adopted_dir)
+    assert adopted_store.mac == "021122334455"
+    assert adopted_store.adopted is True
+
+    # 2. Setting a different configured_mac automatically clears stale adoption state.
+    migrated = DeviceStateStore(adopted_dir, configured_mac="94:2A:6F:AA:BB:CC")
+    assert migrated.mac == "942A6FAABBCC"
+    assert migrated.adopted is False
+    assert "management" not in migrated.state
+    assert "credential" not in migrated.state
+
+    # 3. Unadopted non-Ubiquiti persisted MAC auto-upgrades to a Ubiquiti OUI on startup.
+    unadopted_dir = tmp_path / "unadopted"
+    unadopted_dir.mkdir()
+    (unadopted_dir / "device-state.json").write_text(
+        '{"mac": "FE0349112233", "adopted": false}',
+        encoding="utf-8",
+    )
+    upgraded = DeviceStateStore(unadopted_dir)
+    assert upgraded.mac != "FE0349112233"
+    assert is_ubiquiti_mac(upgraded.mac) is True
+    assert upgraded.adopted is False
+
+
+@pytest.mark.parametrize(
+    ("mac", "pinned", "expect_hint"),
+    [
+        ("FE0349112233", False, True),
+        ("FE0349112233", True, True),
+        ("942A6F112233", False, False),
+    ],
+)
+async def test_control_abnormal_1006_reports_protect_74118_hint_for_non_ubiquiti_mac(
+    tmp_path: Path,
+    mac: str,
+    pinned: bool,
+    expect_hint: bool,
+):
+    async def drop_socket(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await asyncio.sleep(0.02)
+        if request.transport is not None:
+            request.transport.close()
+        return ws
+
+    async with _control_fixture(tmp_path / "with spaces", drop_socket) as (ctrl, cfg):
+        ctrl.store.state["mac"] = mac
+        ctrl.store.state["adopted"] = True
+        ctrl.store.save()
+        if pinned:
+            cfg.device.mac = mac
+        await ctrl.start()
+        await _wait_until(lambda: ctrl.last_error is not None)
+        assert "close_code=1006" in ctrl.last_error
+        if expect_hint:
+            assert "Protect 7.4.118+" in ctrl.last_error
+            assert f"keystone reset-adoption --state-dir '{cfg.state_dir}' --target aikey --yes" in ctrl.last_error
+            assert "(see https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac)" in ctrl.last_error
+            if pinned:
+                assert f"(device.mac={mac})" in ctrl.last_error
+                assert "update device.mac to a Ubiquiti OUI MAC" in ctrl.last_error
+            else:
+                assert f"(MAC={mac}); stop Keystone" in ctrl.last_error
+        else:
+            assert "Protect 7.4.118+" not in ctrl.last_error
+
+
+async def test_animal_summary_needs_live_camera_permission(tmp_path):
+    cfg = Config(state_dir=tmp_path)
+    cfg.vision.provider = "disabled"
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    ctrl = ControlService(
+        cfg, store, client_ssl_context=None, expected_fingerprint="0" * 64,
+        job_handler=AsyncMock(), queue_status=dict,
+    )
+    ctrl.connected = True
+    assert not ctrl.allows_animal_summary(None)
+    await ctrl._dispatch_command("recognizeKeyFrames", {"camera": "cam1", "postVLM": True})
+    assert not ctrl.allows_animal_summary("cam1")
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {"enableRAM": True})
+    assert ctrl.allows_animal_summary(None) and ctrl.allows_animal_summary("cam1")
+    assert not ctrl.get_info()["featureFlags"]["supportAiSummary"]["enabled"]
+    assert not ctrl.allows_animal_summary("cam2")
+    cfg.vision.allowed_cameras = ["cam2"]
+    assert not ctrl.allows_animal_summary(None)
+    cfg.vision.allowed_cameras.clear()
+    await ctrl._dispatch_command("recognizeKeyFrames", {"camera": "cam1", "postVLM": False})
+    assert not ctrl.allows_animal_summary("cam1")

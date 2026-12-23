@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 import urllib.request
@@ -31,16 +32,18 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from keystone_perception.geometry import iou_xyxy as iou_xyxy
+from keystone_perception.text_utils import compile_names_pattern, find_mentioned_names, redact_names
 from PIL import Image, ImageOps
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, FacesConfig
 from .ort_runtime import create_onnx_session, session_provider_label
-from .text_utils import compile_names_pattern, find_mentioned_names, redact_names
 
 LOG = logging.getLogger(__name__)
 
@@ -62,18 +65,24 @@ ARCFACE_TEMPLATE = np.array(
 )
 
 _INSIGHTFACE_RELEASE = "https://github.com/deepinsight/insightface/releases/download/v0.7"
+_OPENCV_ZOO_MODELS = (
+    "https://media.githubusercontent.com/media/opencv/opencv_zoo/"
+    "48b10fa505aeb51fbd127fc60a5c660040e823b7/models"
+)
 
 
 @dataclass(frozen=True)
 class FaceModelSpec:
-    """A single ONNX file inside an official InsightFace model-pack zip."""
+    """An ONNX file from an InsightFace pack or directly from the pinned OpenCV Zoo."""
 
-    pack: str
+    pack: str | None
     member: str
     sha256: str
 
     @property
     def url(self) -> str:
+        if self.pack is None:
+            return f"{_OPENCV_ZOO_MODELS}/{self.member}"
         return f"{_INSIGHTFACE_RELEASE}/{self.pack}.zip"
 
     @property
@@ -92,6 +101,11 @@ DETECTOR_MODELS: dict[str, FaceModelSpec] = {
         "det_500m.onnx",
         "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
     ),
+    "yunet": FaceModelSpec(
+        None,
+        "face_detection_yunet/face_detection_yunet_2023mar.onnx",
+        "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    ),
 }
 
 RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
@@ -104,6 +118,11 @@ RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
         "buffalo_sc",
         "w600k_mbf.onnx",
         "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
+    ),
+    "sface": FaceModelSpec(
+        None,
+        "face_recognition_sface/face_recognition_sface_2021dec.onnx",
+        "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
     ),
 }
 
@@ -126,6 +145,8 @@ class FaceDetection:
     yaw: float = 0.0  # signed frontalness proxy (0 = frontal, |1| ~ strong profile)
     quality_ok: bool = False
     reject_reason: str = ""
+    detector_face_px: float | None = None  # short side in detector space before oblique box mapping
+    detector_sharpness: float | None = None  # sharpness measured inside the rotated detector box
 
     @property
     def width(self) -> float:
@@ -137,8 +158,11 @@ class FaceDetection:
 
     @property
     def face_px(self) -> float:
-        """Short side of the face box in source pixels (resolution available to the embedder)."""
-        return min(self.width, self.height)
+        """Short side of the face box in pixels (bounded by detector-space size on rotated passes)."""
+        mapped = min(self.width, self.height)
+        if self.detector_face_px is None:
+            return mapped
+        return min(mapped, self.detector_face_px)
 
     @property
     def center(self) -> tuple[float, float]:
@@ -397,6 +421,88 @@ def invert_affine(m: np.ndarray) -> np.ndarray:
     return np.linalg.inv(full)[:2]
 
 
+def rotate_image_cw(image: Image.Image, degrees: float) -> tuple[Image.Image, np.ndarray]:
+    """Rotate ``image`` clockwise by ``degrees``, expanding the canvas so no pixels clip.
+
+    Returns ``(rotated, inv_affine)`` where ``inv_affine`` is a ``(2, 3)`` matrix mapping
+    rotated coordinates ``(x', y')`` back to original image pixels ``(x, y)``. Multiples of
+    90 degrees use lossless pixel transposes.
+    """
+    w, h = image.size
+    deg = float(degrees) % 360.0
+    if deg == 0.0:
+        return image, np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    if deg == 90.0:
+        return (
+            image.transpose(Image.Transpose.ROTATE_270),
+            np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, float(h)]], dtype=np.float64),
+        )
+    if deg == 180.0:
+        return (
+            image.transpose(Image.Transpose.ROTATE_180),
+            np.array([[-1.0, 0.0, float(w)], [0.0, -1.0, float(h)]], dtype=np.float64),
+        )
+    if deg == 270.0:
+        return (
+            image.transpose(Image.Transpose.ROTATE_90),
+            np.array([[0.0, -1.0, float(w)], [1.0, 0.0, 0.0]], dtype=np.float64),
+        )
+
+    rad = math.radians(deg)
+    c, s = math.cos(rad), math.sin(rad)
+    new_w = max(1, int(math.ceil(abs(w * c) + abs(h * s))))
+    new_h = max(1, int(math.ceil(abs(w * s) + abs(h * c))))
+    cx, cy = w / 2.0, h / 2.0
+    ncx, ncy = new_w / 2.0, new_h / 2.0
+    inv = np.array(
+        [
+            [c, s, cx - c * ncx - s * ncy],
+            [-s, c, cy + s * ncx - c * ncy],
+        ],
+        dtype=np.float64,
+    )
+    coeffs = (inv[0, 0], inv[0, 1], inv[0, 2], inv[1, 0], inv[1, 1], inv[1, 2])
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    rotated = rgb.transform(
+        (new_w, new_h),
+        Image.Transform.AFFINE,
+        coeffs,
+        resample=Image.Resampling.BILINEAR,
+        fillcolor=(0, 0, 0),
+    )
+    return rotated, inv
+
+
+def map_rotated_detection(
+    box: Sequence[float],
+    landmarks: np.ndarray,
+    inv_affine: np.ndarray,
+    image_size: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Map a rotated-space face ``(box, landmarks)`` back into source image pixels.
+
+    Uses the axis-aligned bounding box of the ellipse inscribed in the rotated face box:
+    identical to exact corner mapping at multiples of 90 degrees while avoiding ``sqrt(2)``
+    box inflation at oblique angles such as 45 or 60 degrees. Size eligibility still uses
+    the detector-space short side via ``FaceDetection.detector_face_px``.
+    """
+    w, h = image_size
+    rx1, ry1, rx2, ry2 = (float(v) for v in box[:4])
+    center = apply_affine(inv_affine, np.array([(rx1 + rx2) / 2.0, (ry1 + ry2) / 2.0]))
+    a, b = max(0.0, rx2 - rx1) / 2.0, max(0.0, ry2 - ry1) / 2.0
+    c, s = float(inv_affine[0, 0]), float(inv_affine[0, 1])
+    half_w = math.hypot(a * c, b * s)
+    half_h = math.hypot(a * s, b * c)
+    x1 = max(0.0, min(float(w), float(center[0]) - half_w))
+    y1 = max(0.0, min(float(h), float(center[1]) - half_h))
+    x2 = max(0.0, min(float(w), float(center[0]) + half_w))
+    y2 = max(0.0, min(float(h), float(center[1]) + half_h))
+    if x2 - x1 < 2.0 or y2 - y1 < 2.0:
+        return None
+    kps = apply_affine(inv_affine, landmarks)
+    return np.array([x1, y1, x2, y2], dtype=np.float64), kps
+
+
 def align_face(
     image: Image.Image, landmarks: np.ndarray, size: int = ALIGNED_FACE_SIZE
 ) -> Image.Image:
@@ -415,15 +521,17 @@ def align_face(
     )
 
 
-def laplacian_variance(gray: np.ndarray) -> float:
-    """Variance of the 4-neighbour Laplacian (higher = sharper)."""
+def _laplacian_map(gray: np.ndarray) -> np.ndarray:
     g = np.asarray(gray, dtype=np.float32)
     if g.ndim != 2 or g.shape[0] < 3 or g.shape[1] < 3:
-        return 0.0
-    lap = (
-        g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:] - 4.0 * g[1:-1, 1:-1]
-    )
-    return float(lap.var())
+        return np.empty((0, 0), dtype=np.float32)
+    return g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:] - 4.0 * g[1:-1, 1:-1]
+
+
+def laplacian_variance(gray: np.ndarray) -> float:
+    """Variance of the 4-neighbour Laplacian (higher = sharper)."""
+    lap = _laplacian_map(gray)
+    return float(lap.var()) if lap.size else 0.0
 
 
 def _binomial_smooth_3x3(gray: np.ndarray) -> np.ndarray:
@@ -487,6 +595,131 @@ def face_sharpness(
         )
     gray = np.asarray(crop, dtype=np.float32)
     return laplacian_variance(_binomial_smooth_3x3(gray))
+
+
+def _project_grid_to_rotated(
+    fwd: np.ndarray,
+    x_origin: float,
+    y_origin: float,
+    height: int,
+    width: int,
+    sx: float = 1.0,
+    sy: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    xs = x_origin + (np.arange(width, dtype=np.float64) + 0.5) / sx
+    ys = y_origin + (np.arange(height, dtype=np.float64) + 0.5) / sy
+    u = fwd[0, 0] * xs[None, :] + fwd[0, 1] * ys[:, None] + fwd[0, 2]
+    v = fwd[1, 0] * xs[None, :] + fwd[1, 1] * ys[:, None] + fwd[1, 2]
+    return u, v
+
+
+def rotated_face_sharpness(
+    image: Image.Image,
+    rot_bbox: Sequence[float],
+    inv_affine: np.ndarray,
+    *,
+    max_side: int = ALIGNED_FACE_SIZE,
+) -> float:
+    """Measure native-resolution face sharpness strictly inside a rotated detector box.
+
+    Multiples of 90 degrees map to exact axis-aligned source boxes and delegate directly
+    to :func:`face_sharpness`. Oblique angles measure the smoothed 4-neighbour Laplacian
+    variance on un-resampled source pixels whose entire filter stencil lies inside
+    ``rot_bbox`` (preferring the same 10% inset as :func:`face_sharpness`), preventing
+    background texture in the corners of the axis-aligned Protect box or black fill
+    borders near the frame edge from inflating sharpness.
+    """
+    if len(rot_bbox) < 4:
+        return 0.0
+    rx1, ry1, rx2, ry2 = (float(v) for v in rot_bbox[:4])
+    if not all(math.isfinite(v) for v in (rx1, ry1, rx2, ry2)):
+        return 0.0
+    rw, rh = rx2 - rx1, ry2 - ry1
+    if rw < 3.0 or rh < 3.0:
+        return 0.0
+
+    corners = apply_affine(
+        inv_affine,
+        np.array([[rx1, ry1], [rx2, ry1], [rx2, ry2], [rx1, ry2]], dtype=np.float64),
+    )
+    c, s = float(inv_affine[0, 0]), float(inv_affine[0, 1])
+    if abs(c) < 1e-9 or abs(s) < 1e-9:
+        return face_sharpness(
+            image,
+            (
+                float(corners[:, 0].min()),
+                float(corners[:, 1].min()),
+                float(corners[:, 0].max()),
+                float(corners[:, 1].max()),
+            ),
+            max_side=max_side,
+        )
+
+    w, h = image.size
+    cx1 = max(0, int(math.floor(float(corners[:, 0].min()))))
+    cy1 = max(0, int(math.floor(float(corners[:, 1].min()))))
+    cx2 = min(w, int(math.ceil(float(corners[:, 0].max()))))
+    cy2 = min(h, int(math.ceil(float(corners[:, 1].max()))))
+    if cx2 - cx1 < 3 or cy2 - cy1 < 3:
+        return 0.0
+
+    crop_img = image.crop((cx1, cy1, cx2, cy2)).convert("L")
+    cw, ch = crop_img.size
+    fwd = invert_affine(inv_affine)
+
+    sx = 1.0
+    sy = 1.0
+    downscaled = False
+    used_inset = 0.1 if (rw * 0.8 >= 3.0 and rh * 0.8 >= 3.0) else 0.0
+    target_max = max(3, round(max_side * (1.0 - 2.0 * used_inset))) if max_side > 0 else 0
+    det_long_inset = max(rw, rh) * (1.0 - 2.0 * used_inset)
+    if target_max > 0 and det_long_inset > target_max:
+        ratio = target_max / det_long_inset
+        arr0 = np.asarray(crop_img, dtype=np.uint8)
+        u0, v0 = _project_grid_to_rotated(fwd, cx1, cy1, ch, cw)
+        inside0 = (u0 >= rx1) & (u0 <= rx2) & (v0 >= ry1) & (v0 <= ry2)
+        if not np.any(inside0):
+            return 0.0
+        fill = int(round(float(arr0[inside0].mean())))
+        masked = np.where(inside0, arr0, fill).astype(np.uint8)
+        new_w = max(3, round(cw * ratio))
+        new_h = max(3, round(ch * ratio))
+        crop_img = Image.fromarray(masked, mode="L").resize(
+            (new_w, new_h), Image.Resampling.LANCZOS
+        )
+        sx = new_w / cw
+        sy = new_h / ch
+        downscaled = True
+
+    gray = np.asarray(crop_img, dtype=np.float32)
+    smooth = _binomial_smooth_3x3(gray)
+    pad = (gray.shape[0] - smooth.shape[0]) // 2
+    lap = _laplacian_map(smooth)
+    if lap.size == 0:
+        return 0.0
+
+    lh, lw = lap.shape
+    offset = pad + 1
+    u, v = _project_grid_to_rotated(fwd, cx1 + offset / sx, cy1 + offset / sy, lh, lw, sx, sy)
+    # Keep the binomial + Laplacian stencil (plus half-pixel boundary slack, and LANCZOS
+    # support when downscaled) strictly inside rot_bbox.
+    radii = (offset + 3.5, offset + 0.5) if downscaled else (offset + 0.5,)
+    for stencil_r in radii:
+        radius_x = stencil_r / sx
+        radius_y = stencil_r / sy
+        stencil_u = abs(fwd[0, 0]) * radius_x + abs(fwd[0, 1]) * radius_y
+        stencil_v = abs(fwd[1, 0]) * radius_x + abs(fwd[1, 1]) * radius_y
+        for inset in (0.1, 0.0):
+            min_u = max(rx1 + rw * inset, rx1 + stencil_u)
+            max_u = min(rx2 - rw * inset, rx2 - stencil_u)
+            min_v = max(ry1 + rh * inset, ry1 + stencil_v)
+            max_v = min(ry2 - rh * inset, ry2 - stencil_v)
+            if max_u <= min_u or max_v <= min_v:
+                continue
+            mask = (u >= min_u) & (u <= max_u) & (v >= min_v) & (v <= max_v)
+            if int(mask.sum()) >= 4:
+                return float(lap[mask].var())
+    return 0.0
 
 
 def estimate_yaw(landmarks: np.ndarray) -> float:
@@ -558,6 +791,39 @@ def face_quality_score(det: FaceDetection) -> int:
     return int(max(0, min(100, round(q * 100))))
 
 
+def crop_square_jpeg(
+    image_bytes: bytes | Image.Image,
+    bbox_px: Sequence[float],
+    *,
+    padding: float,
+    max_side: int,
+    min_side: int = 1,
+    quality: int = 90,
+    y_bias: float = 0.0,
+) -> tuple[bytes, int, int]:
+    """Square JPEG around a box (``padding`` x the box's long side) -> (jpeg, width, height).
+
+    The square is at least ``min_side`` px (clamped to the frame), shifted (never squashed) to
+    stay inside the image, and shrinks only when the image itself is smaller; output is at most
+    ``max_side`` px square. ``y_bias`` moves the center down by that fraction of the side.
+    """
+    img = load_image(image_bytes)
+    w, h = img.size
+    x1, y1, x2, y2 = (float(v) for v in bbox_px[:4])
+    target = max(float(min_side), max(x2 - x1, y2 - y1, 1.0) * max(1.0, float(padding)))
+    side = max(1, min(round(target), w, h))
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0 + y_bias * side
+    left = min(max(0, round(cx - side / 2.0)), w - side)
+    top = min(max(0, round(cy - side / 2.0)), h - side)
+    crop = img.crop((left, top, left + side, top + side))
+    if crop.size[0] > max_side or crop.size[1] > max_side:
+        crop = crop.resize((max_side, max_side), Image.Resampling.LANCZOS)
+    buf = BytesIO()
+    crop.save(buf, format="JPEG", quality=int(quality))
+    return buf.getvalue(), crop.size[0], crop.size[1]
+
+
 def crop_square_face_jpeg(
     image_bytes: bytes | Image.Image,
     bbox_px: Sequence[float],
@@ -566,39 +832,12 @@ def crop_square_face_jpeg(
     max_side: int = 320,
     quality: int = 90,
 ) -> bytes:
-    """Square head-and-shoulders JPEG around a face box (``padding`` x the box's long side).
-
-    The square is shifted (never squashed) to stay inside the image and shrinks only when the
-    image itself is smaller; output is at most ``max_side`` px square.
-    """
-    img = load_image(image_bytes)
-    w, h = img.size
-    x1, y1, x2, y2 = (float(v) for v in bbox_px[:4])
-    side = max(1, min(round(max(x2 - x1, y2 - y1, 1.0) * max(1.0, float(padding))), w, h))
-    cx = (x1 + x2) / 2.0
-    cy = (y1 + y2) / 2.0 + 0.1 * side  # bias downwards a little to include the chin/shoulders
-    left = min(max(0, round(cx - side / 2.0)), w - side)
-    top = min(max(0, round(cy - side / 2.0)), h - side)
-    crop = img.crop((left, top, left + side, top + side))
-    if crop.size[0] > max_side or crop.size[1] > max_side:
-        crop = crop.resize((max_side, max_side), Image.Resampling.LANCZOS)
-    buf = BytesIO()
-    crop.save(buf, format="JPEG", quality=int(quality))
-    return buf.getvalue()
-
-
-def iou_xyxy(a: Sequence[float], b: Sequence[float]) -> float:
-    x1 = max(a[0], b[0])
-    y1 = max(a[1], b[1])
-    x2 = min(a[2], b[2])
-    y2 = min(a[3], b[3])
-    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
-    if inter <= 0:
-        return 0.0
-    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
-    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
-    denom = area_a + area_b - inter
-    return inter / denom if denom > 0 else 0.0
+    """Square head-and-shoulders JPEG around a face box (``padding`` x the box's long side)."""
+    # Bias downwards a little to include the chin/shoulders.
+    jpeg, _, _ = crop_square_jpeg(
+        image_bytes, bbox_px, padding=padding, max_side=max_side, quality=quality, y_bias=0.1
+    )
+    return jpeg
 
 
 def _nms(boxes: np.ndarray, scores: np.ndarray, thresh: float) -> list[int]:
@@ -651,18 +890,27 @@ def _sha256_file(path: Path) -> str:
 
 
 def ensure_face_model(spec: FaceModelSpec, model_dir: Path, *, auto_download: bool) -> Path:
-    """Return a verified local path for ``spec``, downloading the pack zip if allowed."""
+    """Return a verified local path for ``spec``, downloading the selected model if allowed."""
     target = model_dir / spec.filename
     if target.is_file():
         digest = _sha256_file(target)
         if digest == spec.sha256:
             return target
         LOG.warning("Face model %s has unexpected SHA-256 %s; re-fetching", target, digest)
-        target.unlink()
     if not auto_download:
         raise FileNotFoundError(f"Missing face model {target} (faces.auto_download is false)")
 
     model_dir.mkdir(parents=True, exist_ok=True)
+    if spec.pack is None:
+        from .embedder import _download_file
+
+        # Standalone devices can share the model directory. Give each download its own staging path.
+        with tempfile.TemporaryDirectory(dir=model_dir) as staging:
+            downloaded = Path(staging) / spec.filename
+            _download_file(spec.url, downloaded, expected_sha256=spec.sha256)
+            downloaded.replace(target)
+        return target
+
     zip_path = model_dir / f".{spec.pack}.zip.part"
     LOG.info("Downloading face model pack %s -> %s", spec.url, model_dir)
     req = urllib.request.Request(spec.url, headers={"User-Agent": USER_AGENT})
@@ -674,12 +922,13 @@ def ensure_face_model(spec: FaceModelSpec, model_dir: Path, *, auto_download: bo
                     break
                 out.write(chunk)
         with zipfile.ZipFile(zip_path) as zf:
-            wanted = [
-                s
-                for s in (*DETECTOR_MODELS.values(), *RECOGNIZER_MODELS.values())
-                if s.pack == spec.pack
+            wanted = [spec] + [
+                other for other in (*DETECTOR_MODELS.values(), *RECOGNIZER_MODELS.values())
+                if other.pack == spec.pack and other != spec
             ]
             names = set(zf.namelist())
+            if spec.member not in names:
+                raise FileNotFoundError(f"{spec.member} not found in {spec.pack}.zip")
             for other in wanted:
                 if other.member not in names:
                     continue
@@ -702,8 +951,6 @@ def ensure_face_model(spec: FaceModelSpec, model_dir: Path, *, auto_download: bo
                 tmp.replace(dest)
     finally:
         zip_path.unlink(missing_ok=True)
-    if not target.is_file():
-        raise FileNotFoundError(f"{spec.member} not found in {spec.pack}.zip")
     return target
 
 
@@ -804,6 +1051,62 @@ class ScrfdDetector:
         return results
 
 
+class YuNetDetector:
+    """Decode score, box and five landmarks at strides 8, 16, 32 (FaceDetectorYN)."""
+
+    _STRIDES = (8, 16, 32)
+
+    def __init__(self, session: Any, *, input_size: int) -> None:
+        inp = session.get_inputs()[0]
+        if list(inp.shape) != [1, 3, input_size, input_size]:
+            raise ValueError(f"faces.det_size={input_size} is incompatible with YuNet {inp.shape}")
+        self.size = input_size
+        self.input = inp.name
+        self.session = session
+        self.outputs = [f"{head}_{s}" for s in self._STRIDES for head in ("cls", "obj", "bbox", "kps")]
+        if set(self.outputs) != {output.name for output in session.get_outputs()}:
+            raise ValueError("Expected YuNet score, box, and landmark outputs at strides 8, 16, and 32")
+
+    def detect(
+        self, image: Image.Image, *, score_threshold: float = 0.5, max_upscale: float = 4.0
+    ) -> list[tuple[np.ndarray, float, np.ndarray]]:
+        w, h = image.size
+        if min(w, h) < 8:
+            return []
+        scale = min(self.size / max(w, h), max_upscale)
+        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        resized = np.asarray(image.resize((nw, nh), Image.Resampling.BILINEAR))
+        # OpenCV blobFromImage consumes unscaled BGR, padding the bottom / right with zeros.
+        blob = np.zeros((1, 3, self.size, self.size), np.float32)
+        blob[0, :, :nh, :nw] = resized[:, :, ::-1].transpose(2, 0, 1)
+        outputs = self.session.run(self.outputs, {self.input: blob})
+        scores, boxes, landmarks = [], [], []
+        for stride, (cls, obj, box, kps) in zip(self._STRIDES, batched(outputs, 4), strict=True):
+            confidence = np.sqrt(np.clip(cls.ravel(), 0, 1) * np.clip(obj.ravel(), 0, 1))
+            keep = np.flatnonzero(confidence >= score_threshold)
+            if not keep.size:
+                continue
+            row, col = np.divmod(keep, self.size // stride)
+            grid = np.column_stack((col, row))
+            box = box.reshape(-1, 4)[keep]
+            centers = (grid + box[:, :2]) * stride
+            half_sizes = np.exp(box[:, 2:]) * (stride / 2)
+            boxes.append(np.column_stack((centers - half_sizes, centers + half_sizes)))
+            landmarks.append((grid[:, None, :] + kps.reshape(-1, 5, 2)[keep]) * stride)
+            scores.append(confidence[keep])
+        if not scores:
+            return []
+        scores = np.concatenate(scores)
+        boxes = np.concatenate(boxes) * np.array([w / nw, h / nh] * 2)
+        landmarks = np.concatenate(landmarks) * np.array([w / nw, h / nh])
+        detections = []
+        for i in _nms(boxes, scores, 0.3):
+            box = np.clip(boxes[i], 0, [w, h, w, h])
+            if min(box[2:] - box[:2]) >= 2:
+                detections.append((box, float(scores[i]), landmarks[i]))
+        return detections
+
+
 # --------------------------------------------------------------------------------------
 # ArcFace embedder
 # --------------------------------------------------------------------------------------
@@ -838,6 +1141,33 @@ class ArcFaceEmbedder:
         return emb / norms
 
 
+class SFaceEmbedder:
+    """OpenCV FaceRecognizerSF input and cosine metric in Keystone's 512-float wire format."""
+
+    def __init__(self, session: Any) -> None:
+        inp, out = session.get_inputs()[0], session.get_outputs()[0]
+        if list(inp.shape) != [1, 3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE] or list(out.shape) != [1, 128]:
+            raise ValueError(f"Unexpected SFace graph {inp.shape} -> {out.shape}")
+        self.input, self.output = inp.name, out.name
+        self.session = session
+
+    def embed(self, faces: Sequence[Image.Image]) -> np.ndarray:
+        result = np.zeros((len(faces), FACE_EMBED_DIM), np.float32)
+        for index, face in enumerate(faces):
+            # Keystone align_face uses the same five-point 112x112 template as OpenCV.
+            # SFace normalizes pixels inside the ONNX graph. Input is raw RGB, 0..255.
+            rgb = np.asarray(face.convert("RGB"), dtype=np.float32)
+            blob = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
+            vector = self.session.run([self.output], {self.input: blob})[0].reshape(128)
+            norm = np.linalg.norm(vector)
+            if not np.isfinite(norm) or norm <= 0:
+                raise ValueError("Invalid SFace embedding norm")
+            # Fixed zero extension is an isometry for SFace cosine and L2 distances.
+            # This model space is distinct from InsightFace / Ubiquiti embeddings.
+            result[index, :128] = vector / norm
+        return result
+
+
 # --------------------------------------------------------------------------------------
 # Analyzer (detect -> align -> quality -> embed)
 # --------------------------------------------------------------------------------------
@@ -861,10 +1191,8 @@ class FaceAnalyzer:
         self.config = config
         self.acceleration = acceleration
         self.model_dir = Path(config.model_dir)
-        self.detector: ScrfdDetector | None = None
-        self.embedder: ArcFaceEmbedder | None = None
-        self.detector_provider: str = "unloaded"
-        self.recognizer_provider: str = "unloaded"
+        self.detector: ScrfdDetector | YuNetDetector | None = None
+        self.embedder: ArcFaceEmbedder | SFaceEmbedder | None = None
         self._load_lock = threading.Lock()
 
     @property
@@ -876,6 +1204,14 @@ class FaceAnalyzer:
     @property
     def ready(self) -> bool:
         return self.detector is not None and self.embedder is not None
+
+    @property
+    def detector_provider(self) -> str:
+        return session_provider_label(self.detector.session) if self.detector else "unloaded"
+
+    @property
+    def recognizer_provider(self) -> str:
+        return session_provider_label(self.embedder.session) if self.embedder else "unloaded"
 
     def prepare_sync(self) -> None:
         with self._load_lock:
@@ -889,27 +1225,35 @@ class FaceAnalyzer:
             )
             threads = max(1, int(self.config.threads))
             if _ort_session is _default_ort_session:
-                det_sess, self.detector_provider = create_onnx_session(
+                det_sess, _ = create_onnx_session(
                     det_path,
                     threads=threads,
                     acceleration=self.acceleration,
+                    allow_cuda=True,
+                    allow_migraphx=True,
                     allow_openvino=True,
+                    # Both SCRFD exports benefited at Keystone's 640px input size.
+                    allow_coreml=self.config.detector != "yunet" and self.config.det_size == 640,
                     label=f"face:{self.config.detector}",
                 )
-                rec_sess, self.recognizer_provider = create_onnx_session(
+                rec_sess, _ = create_onnx_session(
                     rec_path,
                     threads=threads,
                     acceleration=self.acceleration,
+                    allow_cuda=True,
+                    allow_migraphx=True,
                     allow_openvino=True,
+                    allow_coreml=self.config.recognizer == "w600k_r50",
                     label=f"face:{self.config.recognizer}",
                 )
             else:
                 det_sess = _ort_session(det_path, threads)
                 rec_sess = _ort_session(rec_path, threads)
-                self.detector_provider = session_provider_label(det_sess)
-                self.recognizer_provider = session_provider_label(rec_sess)
-            self.detector = ScrfdDetector(det_sess, input_size=self.config.det_size)
-            self.embedder = ArcFaceEmbedder(rec_sess)
+            detector = YuNetDetector if self.config.detector == "yunet" else ScrfdDetector
+            embedder = SFaceEmbedder if self.config.recognizer == "sface" else ArcFaceEmbedder
+            self.detector, self.embedder = (
+                detector(det_sess, input_size=self.config.det_size), embedder(rec_sess),
+            )
             LOG.info(
                 "Loaded face models %s (%s) + %s (%s) from %s (threads=%d)",
                 self.config.detector,
@@ -943,20 +1287,65 @@ class FaceAnalyzer:
         *,
         regions: Iterable[tuple[float, float, float, float]] | None = None,
         full_frame: bool = True,
+        rotations: Sequence[int | float] = (),
     ) -> list[FaceDetection]:
         """Detect faces on the full frame and/or on normalized sub-regions (e.g. person boxes).
 
         Region passes letterbox a crop into the detector input, which recovers small faces
-        that a single full-frame 640px pass would miss. Results are de-duplicated by IoU and
-        always expressed in source-image pixels.
+        that a single full-frame 640px pass would miss. When ``rotations`` is non-empty,
+        each non-zero clockwise angle adds one rotated detector pass whose boxes and
+        5-point landmarks are mapped back into original image coordinates before NMS.
+        Results are de-duplicated by IoU and always expressed in source-image pixels.
         """
         if self.detector is None:
             raise RuntimeError("FaceAnalyzer.prepare() has not been called")
         w, h = image.size
-        thr = min(0.5, self.config.min_det_score)
-        raw: list[tuple[np.ndarray, float, np.ndarray]] = []
+        cfg = self.config
+        thr = min(0.5, cfg.min_det_score)
+        raw: list[tuple[np.ndarray, float, np.ndarray, float | None, float | None]] = []
+        extra_angles: list[float] = []
+        if rotations:
+            seen_mod: set[float] = set()
+            for angle in rotations:
+                mod = float(angle) % 360.0
+                if mod != 0.0 and mod not in seen_mod:
+                    seen_mod.add(mod)
+                    extra_angles.append(float(angle))
+
+        def _box_short_side(box: Sequence[float] | np.ndarray) -> float:
+            return min(max(0.0, float(box[2] - box[0])), max(0.0, float(box[3] - box[1])))
+
+        def _detect_rotated(
+            img: Image.Image, deg: float, offset: tuple[int, int] = (0, 0)
+        ) -> None:
+            rot_img, inv = rotate_image_cw(img, deg)
+            ox, oy = offset
+            box_off = np.array([ox, oy, ox, oy], dtype=np.float64) if ox or oy else None
+            kps_off = np.array([ox, oy], dtype=np.float64) if ox or oy else None
+            for box, score, kps in self.detector.detect(rot_img, score_threshold=thr):  # type: ignore[union-attr]
+                mapped = map_rotated_detection(box, kps, inv, img.size)
+                if mapped is None:
+                    continue
+                mbox, mkps = mapped
+                if box_off is not None and kps_off is not None:
+                    mbox, mkps = mbox + box_off, mkps + kps_off
+                raw.append(
+                    (
+                        mbox,
+                        score,
+                        mkps,
+                        _box_short_side(box),
+                        rotated_face_sharpness(img, box, inv),
+                    )
+                )
+
         if full_frame:
-            raw.extend(self.detector.detect(image, score_threshold=thr))
+            raw.extend(
+                (box, score, kps, None, None)
+                for box, score, kps in self.detector.detect(image, score_threshold=thr)
+            )
+            for deg in extra_angles:
+                _detect_rotated(image, deg)
         for region in regions or ():
             x1 = max(0, int(math.floor(region[0] * w)))
             y1 = max(0, int(math.floor(region[1] * h)))
@@ -969,23 +1358,60 @@ class FaceAnalyzer:
             crop = image.crop((x1, y1, x2, y2))
             for box, score, kps in self.detector.detect(crop, score_threshold=thr):
                 raw.append(
-                    (box + np.array([x1, y1, x1, y1]), score, kps + np.array([x1, y1], dtype=np.float64))
+                    (
+                        box + np.array([x1, y1, x1, y1]),
+                        score,
+                        kps + np.array([x1, y1], dtype=np.float64),
+                        None,
+                        None,
+                    )
                 )
+            if not full_frame:
+                for deg in extra_angles:
+                    _detect_rotated(crop, deg, (x1, y1))
 
-        raw.sort(key=lambda r: -r[1])
-        kept: list[tuple[np.ndarray, float, np.ndarray]] = []
+        if len(raw) > 1:
+            if extra_angles:
+                # Prefer candidates passing all quality gates (score, size, yaw, sharpness)
+                # before raw score so a rejected detection from one orientation cannot
+                # suppress a valid face from another.
+                def _rotated_rank(
+                    cand: tuple[np.ndarray, float, np.ndarray, float | None, float | None],
+                ) -> tuple[bool, float]:
+                    box, score, kps, det_face_px, det_sharpness = cand
+                    face_px = _box_short_side(box)
+                    if det_face_px is not None:
+                        face_px = min(face_px, det_face_px)
+                    sharpness = (
+                        det_sharpness if det_sharpness is not None else face_sharpness(image, box)
+                    )
+                    ok = (
+                        score >= cfg.min_det_score
+                        and face_px >= cfg.min_face_px
+                        and abs(estimate_yaw(kps)) <= cfg.max_yaw
+                        and sharpness >= cfg.min_sharpness
+                    )
+                    return (ok, score)
+
+                raw.sort(key=_rotated_rank, reverse=True)
+            else:
+                raw.sort(key=lambda r: -r[1])
+
+        kept: list[tuple[np.ndarray, float, np.ndarray, float | None, float | None]] = []
         for cand in raw:
             if all(iou_xyxy(cand[0], k[0]) < 0.4 for k in kept):
                 kept.append(cand)
 
         detections: list[FaceDetection] = []
-        for box, score, kps in kept[: max(1, self.config.max_faces_per_frame)]:
+        for box, score, kps, det_face_px, det_sharpness in kept[: max(1, cfg.max_faces_per_frame)]:
             det = FaceDetection(
                 bbox=(float(box[0]), float(box[1]), float(box[2]), float(box[3])),
                 score=score,
                 landmarks=kps,
                 image_size=(w, h),
                 yaw=estimate_yaw(kps),
+                detector_face_px=det_face_px,
+                detector_sharpness=det_sharpness,
             )
             detections.append(det)
         return detections
@@ -997,7 +1423,11 @@ class FaceAnalyzer:
             raise RuntimeError("FaceAnalyzer.prepare() has not been called")
         pending: list[tuple[FaceDetection, Image.Image]] = []
         for det in detections:
-            det.sharpness = face_sharpness(image, det.bbox)
+            det.sharpness = (
+                det.detector_sharpness
+                if det.detector_sharpness is not None
+                else face_sharpness(image, det.bbox)
+            )
             self.assess_quality(det)
             if det.quality_ok or not quality_only:
                 pending.append((det, align_face(image, det.landmarks)))
@@ -1014,10 +1444,11 @@ class FaceAnalyzer:
         regions: Iterable[tuple[float, float, float, float]] | None = None,
         full_frame: bool = True,
         quality_only: bool = True,
+        rotations: Sequence[int | float] = (),
     ) -> list[FaceDetection]:
         """Detect, align, quality-gate and embed faces (synchronous; call via a thread)."""
         img = load_image(image)
-        dets = self.detect(img, regions=regions, full_frame=full_frame)
+        dets = self.detect(img, regions=regions, full_frame=full_frame, rotations=rotations)
         self.embed_detections(img, dets, quality_only=quality_only)
         return dets
 
@@ -1120,6 +1551,9 @@ class FaceGallery:
         try:
             raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
+            return {}
+        except OSError as exc:
+            LOG.warning("Could not read face gallery cache %s: %s", self.cache_path, exc)
             return {}
         if raw.get("version") != CACHE_VERSION or raw.get("model") != self.analyzer.model_id:
             return {}
@@ -1469,9 +1903,11 @@ class FaceRecognizer:
         data: bytes,
         ts: int | None,
         regions: Sequence[tuple[float, float, float, float]],
+        *,
+        rotations: Sequence[int | float] = (),
     ) -> tuple[list[FaceDetection], list[DetectedFace]]:
         """Detect + embed one frame; returns (all detections, quality faces with gallery matches)."""
-        dets = self.analyzer.detect(img, regions=regions, full_frame=True)
+        dets = self.analyzer.detect(img, regions=regions, full_frame=True, rotations=rotations)
         self.analyzer.embed_detections(img, dets, quality_only=True)
         faces = [
             DetectedFace(det, data, ts, self.gallery.match(det, frame_ts=ts))
@@ -1486,12 +1922,15 @@ class FaceRecognizer:
         regions: Sequence[tuple[float, float, float, float]] = (),
         *,
         frame_ts: int | None = None,
+        rotations: Sequence[int | float] = (),
     ) -> list[DetectedFace]:
         """Quality faces (with 512-dim embeddings) in one frame; works with an empty gallery."""
         if not self.ready:
             return []
         self.gallery.maybe_refresh()
-        _dets, faces = self._scan_image(load_image(image_bytes), image_bytes, frame_ts, regions)
+        _dets, faces = self._scan_image(
+            load_image(image_bytes), image_bytes, frame_ts, regions, rotations=rotations
+        )
         return faces
 
     # Name used by the AI Port pipeline (kept as an alias for readability at call sites).
@@ -1500,6 +1939,8 @@ class FaceRecognizer:
     def analyze_frames_sync(
         self,
         frames: Sequence[tuple[int | None, bytes, Sequence[tuple[float, float, float, float]]]],
+        *,
+        rotations: Sequence[int | float] = (),
     ) -> FaceEventResult:
         """Scan (timestamp, jpeg, person_regions) frames and match quality faces."""
         started = time.monotonic()
@@ -1511,7 +1952,7 @@ class FaceRecognizer:
             except Exception as exc:
                 LOG.debug("Face scan skipped undecodable frame: %s", exc)
                 continue
-            dets, faces = self._scan_image(img, data, ts, regions)
+            dets, faces = self._scan_image(img, data, ts, regions, rotations=rotations)
             result.frames_scanned += 1
             result.detections += len(dets)
             for det in dets:
@@ -1537,8 +1978,10 @@ class FaceRecognizer:
     async def analyze_frames(
         self,
         frames: Sequence[tuple[int | None, bytes, Sequence[tuple[float, float, float, float]]]],
+        *,
+        rotations: Sequence[int | float] = (),
     ) -> FaceEventResult:
-        return await asyncio.to_thread(self.analyze_frames_sync, frames)
+        return await asyncio.to_thread(self.analyze_frames_sync, frames, rotations=rotations)
 
     def status(self) -> dict[str, Any]:
         return {

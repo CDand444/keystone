@@ -23,6 +23,7 @@ import hashlib
 import logging
 import math
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +31,11 @@ from typing import Any
 
 import numpy as np
 
-from .config import DEFAULT_AUDIO_ALARMS_MIN_DBFS, DEFAULT_AUDIO_VAD_MIN_DBFS
+from .config import (
+    DEFAULT_AUDIO_ALARMS_MIN_DBFS,
+    DEFAULT_AUDIO_VAD_MIN_DBFS,
+    DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD,
+)
 from .ort_runtime import guard_session
 
 LOG = logging.getLogger(__name__)
@@ -86,15 +91,44 @@ YAMNET_HOP_MS = 480
 
 # AudioSet class indices (verified against yamnet_class_map.csv, 521 classes)
 AUDIOSET_SPEECH = 0  # Speech
+AUDIOSET_CHILD_SPEECH = 1  # Child speech, kid speaking
+AUDIOSET_CONVERSATION = 2  # Conversation
+AUDIOSET_NARRATION = 3  # Narration, monologue
+AUDIOSET_SHOUT = 6  # Shout
+AUDIOSET_YELL = 9  # Yell
+AUDIOSET_CHILDREN_SHOUTING = 10  # Children shouting
+AUDIOSET_WHISPERING = 12  # Whispering
 AUDIOSET_LAUGHTER = 13  # Laughter
 AUDIOSET_BABY_CRY = 20  # Baby cry, infant cry
 AUDIOSET_SINGING = 24  # Singing
+AUDIOSET_BREATHING = 36  # Breathing
+AUDIOSET_WHEEZE = 37  # Wheeze
+AUDIOSET_PANT = 40  # Pant
+AUDIOSET_SNORT = 41  # Snort
 AUDIOSET_COUGH = 42  # Cough
 AUDIOSET_THROAT_CLEARING = 43  # Throat clearing
 AUDIOSET_SNEEZE = 44  # Sneeze
+AUDIOSET_CHATTER = 63  # Chatter
+AUDIOSET_HUBBUB = 65  # Hubbub, speech noise, speech babble
+AUDIOSET_ANIMAL = 67  # Animal
+AUDIOSET_DOMESTIC_ANIMALS = 68  # Domestic animals, pets
 AUDIOSET_DOG = 69  # Dog
 AUDIOSET_BARK = 70  # Bark
+AUDIOSET_WILD_ANIMALS = 103  # Wild animals
+AUDIOSET_BIRD = 106  # Bird
+AUDIOSET_BIRD_VOCALIZATION = 107  # Bird vocalization, bird call, bird song
+AUDIOSET_CHIRP = 108  # Chirp, tweet
+AUDIOSET_SQUAWK = 109  # Squawk
+AUDIOSET_PIGEON = 110  # Pigeon, dove
+AUDIOSET_COO = 111  # Coo
+AUDIOSET_CROW = 112  # Crow
+AUDIOSET_CAW = 113  # Caw
+AUDIOSET_OWL = 114  # Owl
+AUDIOSET_HOOT = 115  # Hoot
 AUDIOSET_MUSIC = 132  # Music
+AUDIOSET_WIND = 277  # Wind
+AUDIOSET_RUSTLING_LEAVES = 278  # Rustling leaves
+AUDIOSET_WIND_NOISE = 279  # Wind noise (microphone)
 AUDIOSET_VEHICLE_HORN = 302  # Vehicle horn, car horn, honking
 AUDIOSET_CAR_ALARM = 304  # Car alarm
 AUDIOSET_AIR_HORN = 312  # Air horn, truck horn
@@ -125,15 +159,44 @@ AUDIOSET_BEEP = 475  # Beep, bleep
 
 _AUDIOSET_CLASS_LABELS: dict[int, str] = {
     AUDIOSET_SPEECH: "Speech",
+    AUDIOSET_CHILD_SPEECH: "ChildSpeech",
+    AUDIOSET_CONVERSATION: "Conversation",
+    AUDIOSET_NARRATION: "Narration",
+    AUDIOSET_SHOUT: "Shout",
+    AUDIOSET_YELL: "Yell",
+    AUDIOSET_CHILDREN_SHOUTING: "ChildrenShouting",
+    AUDIOSET_WHISPERING: "Whispering",
     AUDIOSET_LAUGHTER: "Laughter",
     AUDIOSET_BABY_CRY: "BabyCry",
     AUDIOSET_SINGING: "Singing",
+    AUDIOSET_BREATHING: "Breathing",
+    AUDIOSET_WHEEZE: "Wheeze",
+    AUDIOSET_PANT: "Pant",
+    AUDIOSET_SNORT: "Snort",
     AUDIOSET_COUGH: "Cough",
     AUDIOSET_THROAT_CLEARING: "ThroatClear",
     AUDIOSET_SNEEZE: "Sneeze",
+    AUDIOSET_CHATTER: "Chatter",
+    AUDIOSET_HUBBUB: "Hubbub",
+    AUDIOSET_ANIMAL: "Animal",
+    AUDIOSET_DOMESTIC_ANIMALS: "DomesticAnimal",
     AUDIOSET_DOG: "Dog",
     AUDIOSET_BARK: "Bark",
+    AUDIOSET_WILD_ANIMALS: "WildAnimals",
+    AUDIOSET_BIRD: "Bird",
+    AUDIOSET_BIRD_VOCALIZATION: "BirdCall",
+    AUDIOSET_CHIRP: "Chirp",
+    AUDIOSET_SQUAWK: "Squawk",
+    AUDIOSET_PIGEON: "Pigeon",
+    AUDIOSET_COO: "Coo",
+    AUDIOSET_CROW: "Crow",
+    AUDIOSET_CAW: "Caw",
+    AUDIOSET_OWL: "Owl",
+    AUDIOSET_HOOT: "Hoot",
     AUDIOSET_MUSIC: "Music",
+    AUDIOSET_WIND: "Wind",
+    AUDIOSET_RUSTLING_LEAVES: "RustlingLeaves",
+    AUDIOSET_WIND_NOISE: "WindNoise",
     AUDIOSET_VEHICLE_HORN: "CarHorn",
     AUDIOSET_CAR_ALARM: "CarAlarm",
     AUDIOSET_AIR_HORN: "AirHorn",
@@ -162,6 +225,40 @@ _AUDIOSET_CLASS_LABELS: dict[int, str] = {
     AUDIOSET_BREAKING: "Breaking",
     AUDIOSET_BEEP: "Beep",
 }
+
+_SPEECH_CLASS_INDICES = np.array(
+    [
+        AUDIOSET_SPEECH,
+        AUDIOSET_CHILD_SPEECH,
+        AUDIOSET_CONVERSATION,
+        AUDIOSET_NARRATION,
+        AUDIOSET_SHOUT,
+        AUDIOSET_YELL,
+        AUDIOSET_CHILDREN_SHOUTING,
+        AUDIOSET_WHISPERING,
+        AUDIOSET_CHATTER,
+        AUDIOSET_HUBBUB,
+    ],
+    dtype=np.intp,
+)
+# Animal/bird/wildlife (67..131), respiratory non-speech (36, 37, 40..44), and wind (277..279)
+# classes that commonly trigger Silero VAD on outdoor cameras.
+_SPEECH_CONFOUNDER_INDICES = np.array(
+    [
+        AUDIOSET_BREATHING,
+        AUDIOSET_WHEEZE,
+        AUDIOSET_PANT,
+        AUDIOSET_SNORT,
+        AUDIOSET_COUGH,
+        AUDIOSET_THROAT_CLEARING,
+        AUDIOSET_SNEEZE,
+        *range(AUDIOSET_ANIMAL, 132),
+        AUDIOSET_WIND,
+        AUDIOSET_RUSTLING_LEAVES,
+        AUDIOSET_WIND_NOISE,
+    ],
+    dtype=np.intp,
+)
 
 # Protect 7.3.74 / 7.4.112 AUDIO_TYPES. onAudioAlarm only closes an audio event when *every*
 # one of these keys is present and set to "leave" or "none", so each EventSmartAudio carries all 9.
@@ -340,6 +437,30 @@ def _suppress_if_dominated(
     return score
 
 
+def _validate_yamnet_scores(scores: np.ndarray) -> np.ndarray:
+    arr = np.asarray(scores, dtype=np.float32).reshape(-1)
+    if len(arr) < YAMNET_NUM_CLASSES:
+        raise ValueError(f"Expected {YAMNET_NUM_CLASSES} YAMNet class scores, got {len(arr)}")
+    return arr
+
+
+def score_yamnet_speech(scores: np.ndarray) -> float:
+    """Map a 521-element YAMNet AudioSet probability vector into a human speech score.
+
+    Used to verify Silero VAD ``alrmSpeak`` candidates so bird calls, animal vocalizations,
+    wind, and non-speech respiratory sounds do not false-trigger speech events.
+    """
+    arr = _validate_yamnet_scores(scores)
+    speech_raw = float(arr[_SPEECH_CLASS_INDICES].max())
+    confounder = float(arr[_SPEECH_CONFOUNDER_INDICES].max())
+    return _suppress_if_dominated(
+        speech_raw,
+        confounder,
+        min_confounder=0.30,
+        max_suppressed=0.45,
+    )
+
+
 def score_yamnet_alarms(
     scores: np.ndarray,
     *,
@@ -352,9 +473,7 @@ def score_yamnet_alarms(
     AudioSet classes gate ``alrmGlassBreak`` and other indoor-prone alarms so routine kitchen
     dishes/silverware, coughs, speech, and appliances do not false-trigger.
     """
-    arr = np.asarray(scores, dtype=np.float32).reshape(-1)
-    if len(arr) < YAMNET_NUM_CLASSES:
-        raise ValueError(f"Expected {YAMNET_NUM_CLASSES} YAMNet class scores, got {len(arr)}")
+    arr = _validate_yamnet_scores(scores)
 
     s_speech = float(arr[AUDIOSET_SPEECH])
     s_laughter = float(arr[AUDIOSET_LAUGHTER])
@@ -608,9 +727,12 @@ class _AlarmChannelState:
     active: bool = False
     events_started: int = 0
     candidate_ms: int = 0
+    candidate_active_ms: int = 0
     candidate_gap: int = 0
+    candidate_history: deque[tuple[int, bool, float]] = field(default_factory=deque)
     candidate_windows: int = 0
     candidate_peak_rms: float = 0.0
+    candidate_ready: bool = False
     start_mono: int = 0
     last_hit_mono: int = 0
     cooldown_until: int = -1
@@ -618,9 +740,12 @@ class _AlarmChannelState:
 
     def reset_candidate(self) -> None:
         self.candidate_ms = 0
+        self.candidate_active_ms = 0
         self.candidate_gap = 0
+        self.candidate_history.clear()
         self.candidate_windows = 0
         self.candidate_peak_rms = 0.0
+        self.candidate_ready = False
 
 
 class AudioEventTracker:
@@ -674,6 +799,11 @@ class AudioEventTracker:
     def events_by_type(self) -> dict[str, int]:
         return {k: st.events_started for k, st in self._states.items() if st.events_started > 0}
 
+    @property
+    def speech_candidate_ready(self) -> bool:
+        st = self._states[SPEAK_TYPE]
+        return not st.active and st.candidate_ready
+
     def _emit_payload(
         self,
         state_map: dict[str, str],
@@ -725,14 +855,47 @@ class AudioEventTracker:
                 return "none"
             if rule.min_duration_ms > 0:
                 if effective_score >= rule.threshold:
+                    st.candidate_history.append((step_ms, True, rms))
                     st.candidate_ms += step_ms + st.candidate_gap
+                    st.candidate_active_ms += step_ms
                     st.candidate_gap = 0
-                    st.candidate_peak_rms = max(st.candidate_peak_rms, rms)
+                    popped = False
+                    while st.candidate_history:
+                        # Evict the oldest hit together with any quiet frames immediately
+                        # following it so trimming never leaves leading quiet frames or drops
+                        # candidate_ms below min_duration_ms.
+                        drop_count = 1
+                        drop_ms = st.candidate_history[0][0]
+                        while (
+                            drop_count < len(st.candidate_history)
+                            and not st.candidate_history[drop_count][1]
+                        ):
+                            drop_ms += st.candidate_history[drop_count][0]
+                            drop_count += 1
+                        if st.candidate_ms - drop_ms < rule.min_duration_ms:
+                            break
+                        for _ in range(drop_count):
+                            old_ms, old_hit, _ = st.candidate_history.popleft()
+                            st.candidate_ms -= old_ms
+                            if old_hit:
+                                st.candidate_active_ms -= old_ms
+                                popped = True
+                    if popped:
+                        st.candidate_peak_rms = max(
+                            (frame_rms for _, is_hit, frame_rms in st.candidate_history if is_hit),
+                            default=rms,
+                        )
+                    else:
+                        st.candidate_peak_rms = max(st.candidate_peak_rms, rms)
                 elif st.candidate_ms > 0:
                     st.candidate_gap += step_ms
+                    st.candidate_history.append((step_ms, False, 0.0))
                     if st.candidate_gap > rule.candidate_gap_ms:
                         st.reset_candidate()
-                if st.candidate_ms > 0 and st.candidate_ms >= rule.min_duration_ms:
+                if (
+                    st.candidate_ms >= rule.min_duration_ms
+                    and st.candidate_active_ms * 2 >= st.candidate_ms
+                ):
                     return "enter"
                 return "none"
 
@@ -761,6 +924,42 @@ class AudioEventTracker:
             return "leave"
         return "moving"
 
+    def _commit_entering(
+        self,
+        entering: list[str],
+        *,
+        wall_ms: int,
+        stream_ms: int,
+        mono_ms: int,
+    ) -> dict[str, Any]:
+        was_active = self.active
+        if not was_active:
+            self.event_id += 1
+            self.events_started += 1
+        peak_rms = 0.0
+        back_ms = 0
+        state_map = {k: ("moving" if st.active else "none") for k, st in self._states.items()}
+        for k in entering:
+            st = self._states[k]
+            rule = self.rules[k]
+            st.active = True
+            st.events_started += 1
+            st.start_mono = mono_ms
+            st.last_hit_mono = mono_ms
+            st.peak_rms = st.candidate_peak_rms
+            peak_rms = max(peak_rms, st.candidate_peak_rms)
+            back_ms = max(back_ms, rule.backdate_ms)
+            st.reset_candidate()
+            state_map[k] = "enter"
+        return self._emit_payload(
+            state_map,
+            wall_ms,
+            stream_ms,
+            mono_ms,
+            peak_rms,
+            backdate_ms=0 if was_active else back_ms,
+        )
+
     def _apply_updates(
         self,
         channel_scores: Mapping[str, float],
@@ -770,6 +969,7 @@ class AudioEventTracker:
         stream_ms: int,
         mono_ms: int,
         step_ms: int,
+        defer_enter: bool = False,
     ) -> list[dict[str, Any]]:
         self._last_rms = float(rms)
         events: list[dict[str, Any]] = []
@@ -787,7 +987,10 @@ class AudioEventTracker:
             if outcome == "leave":
                 leaving.append(alarm_type)
             elif outcome == "enter":
-                entering.append(alarm_type)
+                if defer_enter:
+                    st.candidate_ready = True
+                else:
+                    entering.append(alarm_type)
 
         # Close departing alarms first so a 1->0->1 handoff emits a clean closing leave before
         # starting the next eventId.
@@ -808,33 +1011,9 @@ class AudioEventTracker:
             )
 
         if entering:
-            was_active = self.active
-            if not was_active:
-                self.event_id += 1
-                self.events_started += 1
-            peak_rms = 0.0
-            back_ms = 0
-            state_map = {k: ("moving" if st.active else "none") for k, st in self._states.items()}
-            for k in entering:
-                st = self._states[k]
-                rule = self.rules[k]
-                st.active = True
-                st.events_started += 1
-                st.start_mono = mono_ms
-                st.last_hit_mono = mono_ms
-                st.peak_rms = st.candidate_peak_rms
-                peak_rms = max(peak_rms, st.candidate_peak_rms)
-                back_ms = max(back_ms, rule.backdate_ms)
-                st.reset_candidate()
-                state_map[k] = "enter"
             events.append(
-                self._emit_payload(
-                    state_map,
-                    wall_ms,
-                    stream_ms,
-                    mono_ms,
-                    peak_rms,
-                    backdate_ms=0 if was_active else back_ms,
+                self._commit_entering(
+                    entering, wall_ms=wall_ms, stream_ms=stream_ms, mono_ms=mono_ms
                 )
             )
 
@@ -859,6 +1038,7 @@ class AudioEventTracker:
         stream_ms: int,
         mono_ms: int,
         frame_ms: int = FRAME_MS,
+        defer_enter: bool = False,
     ) -> list[dict[str, Any]]:
         """Feed one Silero VAD frame (32 ms) for ``alrmSpeak``."""
         return self._apply_updates(
@@ -868,7 +1048,29 @@ class AudioEventTracker:
             stream_ms=stream_ms,
             mono_ms=mono_ms,
             step_ms=frame_ms,
+            defer_enter=defer_enter,
         )
+
+    def confirm_speech_enter(
+        self,
+        *,
+        wall_ms: int,
+        stream_ms: int,
+        mono_ms: int,
+    ) -> dict[str, Any] | None:
+        """Commit a deferred ``alrmSpeak`` candidate after external verification passes."""
+        st = self._states[SPEAK_TYPE]
+        if st.active or not st.candidate_ready:
+            return None
+        return self._commit_entering(
+            [SPEAK_TYPE], wall_ms=wall_ms, stream_ms=stream_ms, mono_ms=mono_ms
+        )
+
+    def reject_speech_enter(self) -> None:
+        """Discard a deferred ``alrmSpeak`` candidate after external verification rejects it."""
+        st = self._states[SPEAK_TYPE]
+        if not st.active:
+            st.reset_candidate()
 
     def update(
         self,
@@ -1235,6 +1437,37 @@ class SileroVadDetector:
 
 
 @dataclass
+class TrailingAudioBuffer:
+    """Rolling trailing 16 kHz mono PCM buffer for exact-alignment YAMNet speech verification."""
+
+    window_samples: int = YAMNET_WINDOW_SAMPLES
+    max_samples: int = YAMNET_WINDOW_SAMPLES + WINDOW_SAMPLES
+    buf: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+
+    def append(self, samples: np.ndarray) -> None:
+        incoming = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if len(incoming) == 0:
+            return
+        self.buf = np.concatenate([self.buf, incoming]) if len(self.buf) else incoming.copy()
+
+    def window_ending_before(self, trailing_samples: int) -> np.ndarray:
+        """Return ``window_samples`` ending ``trailing_samples`` before the buffer end."""
+        end = max(0, len(self.buf) - max(0, int(trailing_samples)))
+        start = max(0, end - self.window_samples)
+        win = self.buf[start:end]
+        if len(win) < self.window_samples:
+            return np.pad(win, (self.window_samples - len(win), 0))
+        return win.copy()
+
+    def trim(self) -> None:
+        if len(self.buf) > self.max_samples:
+            self.buf = self.buf[-self.max_samples :].copy()
+
+    def reset(self) -> None:
+        self.buf = np.zeros(0, dtype=np.float32)
+
+
+@dataclass
 class YamnetStreamState:
     """Per-camera sliding 0.975 s (15,600-sample) ring buffer with configurable hop."""
 
@@ -1321,6 +1554,8 @@ class YamnetAudioClassifier:
         self._prepare_lock = asyncio.Lock()
         self.last_error: str | None = None
         self.windows_inferred = 0
+        self.speech_verified = 0
+        self.speech_rejected = 0
 
     @property
     def ready(self) -> bool:
@@ -1469,10 +1704,44 @@ class YamnetAudioClassifier:
         stream.last_diagnostics = diagnostics
         return results
 
+    def _verify_speech_sync(
+        self, waveform: np.ndarray, *, threshold: float
+    ) -> tuple[bool, float, str]:
+        wav = np.asarray(waveform, dtype=np.float32).reshape(-1)
+        if len(wav) < YAMNET_WINDOW_SAMPLES:
+            wav = np.pad(wav, (YAMNET_WINDOW_SAMPLES - len(wav), 0))
+        elif len(wav) > YAMNET_WINDOW_SAMPLES:
+            wav = wav[-YAMNET_WINDOW_SAMPLES:]
+        peak = float(np.max(np.abs(wav)))
+        raw_scores = self.infer_window_sync(wav)
+        speech_score = score_yamnet_speech(raw_scores)
+        diag = format_yamnet_diagnostics(raw_scores, peak=peak)
+        accepted = speech_score >= float(threshold)
+        if accepted:
+            self.speech_verified += 1
+        else:
+            self.speech_rejected += 1
+        return accepted, speech_score, diag
+
+    async def verify_speech(
+        self,
+        waveform: np.ndarray,
+        *,
+        threshold: float = DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD,
+    ) -> tuple[bool, float, str]:
+        """Verify a Silero VAD speech candidate against YAMNet's AudioSet classes."""
+        if self._session is None:
+            raise RuntimeError("YAMNet audio classifier is not prepared")
+        return await asyncio.to_thread(
+            self._verify_speech_sync, waveform, threshold=threshold
+        )
+
     def status(self) -> dict[str, Any]:
         return {
             "model": f"{YAMNET_REPO}@{YAMNET_COMMIT[:12]}",
             "ready": self.ready,
             "windowsInferred": self.windows_inferred,
+            "speechVerified": self.speech_verified,
+            "speechRejected": self.speech_rejected,
             "lastError": self.last_error,
         }
