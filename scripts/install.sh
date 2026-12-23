@@ -201,6 +201,9 @@ Group=ollama
 Environment=OLLAMA_HOST=127.0.0.1:11434
 Environment=OLLAMA_MODELS=/var/lib/ollama/models
 ExecStart=/usr/local/bin/ollama serve
+# The runner's system RAM grows over days of image requests; restart it at this cap
+# rather than let it push the container into swap and stall Keystone.
+MemoryMax=4G
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
