@@ -1755,6 +1755,7 @@ async def test_app_stop_orders_control_before_search():
         embedder=None,
         stt=None,
         notifier=_Closable("notifier"),
+        ha_bridge=SimpleNamespace(stop=AsyncMock()),
         history=_History(),
     )
     await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
@@ -1790,6 +1791,7 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
         embedder=None,
         stt=None,
         notifier=_Closable(),
+        ha_bridge=SimpleNamespace(stop=AsyncMock()),
         history=_History(),
     )
     await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
@@ -1910,6 +1912,7 @@ async def test_runtime_stop_closes_flv_before_management_cleanup_and_can_retry(w
         embedder=SimpleNamespace(close=AsyncMock()),
         stt=None,
         notifier=SimpleNamespace(close=AsyncMock()),
+        ha_bridge=SimpleNamespace(stop=AsyncMock()),
         history=SimpleNamespace(close=lambda: None),
     )
     stopped = asyncio.create_task(KeystoneRuntime.stop(runtime))  # type: ignore[arg-type]
